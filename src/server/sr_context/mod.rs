@@ -281,6 +281,19 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
+    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer
+        } }
+    }
+    #[cfg(feature = "use_io_uring")]
+    #[cfg(feature = "use_only_http1")]
+    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer.unsafe_clone()
+        } }
+    }
     #[inline(always)]
     /// getting the full body bytes from stream
     /// this function will make context allocate heap memory for holding bytes together
@@ -388,6 +401,38 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         }
     }
 
+
+
+    /// Iterates over all request headers for the active HTTP protocol and invokes
+    /// `fun` with each header's name (as `&str`) and raw value (as `&[u8]`).
+    ///
+    /// Note: Although the function is `async`, it currently performs no `.await`
+    /// points, and `fun` is invoked synchronously for each header.
+    pub  fn headers_for_each(&self, mut fun: impl FnMut(&str, &[u8])) {
+        match &self.protocol {
+            // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
+            Protocol::Http1(h) => {
+                let h = h.request.headers();
+                let lines = h.lines();
+                lines.iter().for_each(|l| {
+                    let key = l.key;
+                    let value = l.value.as_bytes();
+                    fun(key, value)
+                });
+            }
+            // HTTP/2: only compiled when HTTP/2 support is enabled by feature flags.
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(c) => {
+                let h = c.request_batch.0.headers();
+                h.iter().for_each(|(k, v)| {
+                    // Normalize header name to &str and pass raw bytes for the value.
+                    let name = k.as_str();
+                    let value = v.as_bytes();
+                    fun(name, value)
+                });
+            }
+        }
+    }
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
         let body = self.get_body_full_bytes().await;
@@ -1030,6 +1075,20 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
+    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer
+        } }
+    }
+    #[cfg(feature = "use_io_uring")]
+    #[cfg(feature = "use_only_http1")]
+    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer.unsafe_clone()
+        } }
+    }
+
 
     /// getting the full body bytes from stream
     /// this function will make context allocate heap memory for holding bytes together
@@ -1147,6 +1206,38 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             _=>{}
         }
         Err(())
+    }
+
+
+    /// Iterates over all request headers for the active HTTP protocol and invokes
+    /// `fun` with each header's name (as `&str`) and raw value (as `&[u8]`).
+    ///
+    /// Note: Although the function is `async`, it currently performs no `.await`
+    /// points, and `fun` is invoked synchronously for each header.
+    pub  fn headers_for_each(&self,mut fun: impl FnMut(&str, &[u8])) {
+        match &self.protocol {
+            // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
+            Protocol::Http1(h) => {
+                let h = h.request.headers();
+                let lines = h.lines();
+                lines.iter().for_each(|l| {
+                    let key = l.key;
+                    let value = l.value.as_bytes();
+                    fun(key, value)
+                });
+            }
+            // HTTP/2: only compiled when HTTP/2 support is enabled by feature flags.
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(c) => {
+                let h = c.request_batch.0.headers();
+                h.iter().for_each(|(k, v)| {
+                    // Normalize header name to &str and pass raw bytes for the value.
+                    let name = k.as_str();
+                    let value = v.as_bytes();
+                    fun(name, value)
+                });
+            }
+        }
     }
 
     /// for getting the body parsed as [Deserialize] json struct

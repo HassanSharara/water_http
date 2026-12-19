@@ -26,6 +26,17 @@ WaterController! {
         GET => / => main(context) async {
             _= context.send_str("hello world").await;
         }
+
+        inject(context){
+
+            let mut sender = context.sender();
+            sender.send_status_code(http::status_code::HttpStatusCode::OK);
+            sender.set_header_ef("Content-Length",11);
+            _=sender.extend_write_buffer(b"\r\nHello World");
+        }
+      
+        
+        
         POST => / =>main_post(context)async {
             _= context.send_str("hello world from post method").await;
         }

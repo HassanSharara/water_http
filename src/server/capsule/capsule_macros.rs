@@ -2085,6 +2085,7 @@ macro_rules! hidden_functions_builder {
         $crate::hidden_functions_builder! (
             @parsed[
                 $($d)*
+               #[allow(unexpected_cfgs)]
                 $pub $async $fn $fn_name<
                     'context,
                     #[cfg(feature = "use_tokio_send")]
@@ -2323,6 +2324,7 @@ macro_rules! hidden_functions_builder {
         $crate::hidden_functions_builder! (
             @parsed[
                 $($d)*
+                #[allow(unexpected_cfgs)]
                 $pub $async $fn $fn_name<
                     'context,
                     #[cfg(feature = "use_tokio_send")]

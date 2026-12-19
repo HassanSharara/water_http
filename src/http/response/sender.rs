@@ -53,6 +53,7 @@ pub  trait HttpSenderTrait {
    fn set_header<K:Display, V:Display>(&mut self,key:K,value:V);
     /// for setting header with the highest efficiency
    fn set_header_ef<'h,K:Into<WaterBytes<'h>>, V:Into<WaterBytes<'h>>>(&mut self,key:K,value:V);
+    
 
     fn send_json<JSON:Serialize>(&mut self,value:&JSON)->
     impl Future<Output=serde_json::Result<()>>;
