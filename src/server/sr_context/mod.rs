@@ -48,7 +48,8 @@ use crate::server::errors::{ServerError, WaterErrors};
 use crate::server::matcher::Matcher;
 #[cfg(feature = "use_only_http1")]
 use water_http_utils::request::headers::HeaderValue;
-pub use crate::server::sr_context::context_accessories::{ContextAccessories,HeaderInterceptorApplyFor};
+use crate::server::encoding::{ContentDecoder};
+pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
 
 pub (crate) enum Protocol<'a,const HEADERS_COUNT:usize
@@ -342,7 +343,51 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
     }
 
-    #[inline(always)]
+
+
+    /// Returns the full request body, decompressed when the client compressed it.
+    ///
+    /// - Reads the `Content-Encoding` header and loads the whole body into memory
+    ///   (see [`Self::get_body_full_bytes`]).
+    /// - If the header names a supported algorithm
+    ///   (`zstd`, `br`, `gzip`, `deflate`, `lz4`, `bzip2`, `snappy`),
+    ///   the body is decoded and returned as [`Cow::Owned`].
+    /// - If there is no `Content-Encoding` header, or it names an algorithm we don't know,
+    ///   the original body is returned as [`Cow::Borrowed`] (no copy).
+    ///
+    /// # Returns
+    /// - `Ok(None)` when the request has no body.
+    /// - `Ok(Some(Cow))` with the decoded body, or the original body when it was not encoded.
+    /// - `Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))` when the header says the body
+    ///   is encoded but decoding fails (corrupt data, wrong algorithm, or the decoded output
+    ///   exceeds the decoder's size limit).
+    /// - Any error from [`Self::get_body_full_bytes`], for example when reading the body fails.
+    ///
+    /// # Notes
+    /// - The stored body is never modified, so it is safe to call this more than once.
+    ///   Each call on an encoded body decodes it again.
+    /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
+    ///   decompression bombs.
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+        // owned logic, so nothing keeps `self` borrowed
+        let logic = self.get_from_headers("Content-Encoding")
+            .and_then(|c| ContentDecoder::detect(c.as_ref()));
+
+        let data = match self.get_body_full_bytes().await? {
+            None => return Ok(None),
+            Some(d) => d,
+        };
+
+        match logic {
+            // not encoded (or unknown algorithm): hand back the original bytes
+            None => Ok(Some(Cow::Borrowed(data.as_slice()))),
+            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+                Some(decoded) => Ok(Some(Cow::Owned(decoded))),
+                None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
+            },
+        }
+    }
+
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
         let body = self.get_body_full_bytes().await;
@@ -1040,6 +1085,49 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
         }
         return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
+    }
+
+    /// Returns the full request body, decompressed when the client compressed it.
+    ///
+    /// - Reads the `Content-Encoding` header and loads the whole body into memory
+    ///   (see [`Self::get_body_full_bytes`]).
+    /// - If the header names a supported algorithm
+    ///   (`zstd`, `br`, `gzip`, `deflate`, `lz4`, `bzip2`, `snappy`),
+    ///   the body is decoded and returned as [`Cow::Owned`].
+    /// - If there is no `Content-Encoding` header, or it names an algorithm we don't know,
+    ///   the original body is returned as [`Cow::Borrowed`] (no copy).
+    ///
+    /// # Returns
+    /// - `Ok(None)` when the request has no body.
+    /// - `Ok(Some(Cow))` with the decoded body, or the original body when it was not encoded.
+    /// - `Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))` when the header says the body
+    ///   is encoded but decoding fails (corrupt data, wrong algorithm, or the decoded output
+    ///   exceeds the decoder's size limit).
+    /// - Any error from [`Self::get_body_full_bytes`], for example when reading the body fails.
+    ///
+    /// # Notes
+    /// - The stored body is never modified, so it is safe to call this more than once.
+    ///   Each call on an encoded body decodes it again.
+    /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
+    ///   decompression bombs.
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+        // owned logic, so nothing keeps `self` borrowed
+        let logic = self.get_from_headers("Content-Encoding")
+            .and_then(|c| ContentDecoder::detect(c.as_ref()));
+
+        let data = match self.get_body_full_bytes().await? {
+            None => return Ok(None),
+            Some(d) => d,
+        };
+
+        match logic {
+            // not encoded (or unknown algorithm): hand back the original bytes
+            None => Ok(Some(Cow::Borrowed(data.as_slice()))),
+            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+                Some(decoded) => Ok(Some(Cow::Owned(decoded))),
+                None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
+            },
+        }
     }
 
     /// getting body as multipart but in efficient way with zero allocation
