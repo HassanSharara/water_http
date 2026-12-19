@@ -196,7 +196,7 @@ pub struct HttpContext<
     peer:&'a SocketAddr,
     /// saving generic parameters injected with requested path
     pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    body_bytes_holder:Option<Vec<u8>>,
+    pub body_bytes_holder:Option<Vec<u8>>,
     pub thread_shared_struct:Option<SHARED>,
     #[cfg(feature = "lazy_response")]
     pub lazy_response:Option<LazyResponse>,
@@ -219,7 +219,7 @@ pub struct HttpContext<
     peer:&'a SocketAddr,
     /// saving generic parameters injected with requested path
     pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    body_bytes_holder:Option<Vec<u8>>,
+    pub body_bytes_holder:Option<Vec<u8>>,
     #[cfg(feature = "lazy_response")]
     pub lazy_response:Option<LazyResponse>,
     context_accessories: ContextAccessories<HEADERS_COUNT,PATH_QUERY_COUNT>
