@@ -2087,7 +2087,10 @@ macro_rules! hidden_functions_builder {
                 $($d)*
                 $pub $async $fn $fn_name<
                     'context,
+                    #[cfg(feature = "use_tokio_send")]
                     MainHolderType: Send + 'static,
+                    #[cfg(not(feature = "use_tokio_send"))]
+                    MainHolderType,
                     #[cfg(feature = "use_tokio_send")]
                     Shared:Clone + Send + 'static,
                     #[cfg(not(feature = "use_tokio_send"))]
@@ -2322,7 +2325,10 @@ macro_rules! hidden_functions_builder {
                 $($d)*
                 $pub $async $fn $fn_name<
                     'context,
+                    #[cfg(feature = "use_tokio_send")]
                     MainHolderType: Send + 'static,
+                    #[cfg(not(feature = "use_tokio_send"))]
+                    MainHolderType,
                     const header_length: usize,
                     const query_length: usize
                 >(

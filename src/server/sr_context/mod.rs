@@ -392,20 +392,21 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     /// getting body as multipart but in efficient way with zero allocation
-    pub async fn get_body_as_multipart_ef(&mut self,
-      callback: impl FnMut(& MultiPartFormDataField, & [u8]) -> FieldCallBackResult
-    )->Result<(),()>{
+    /// getting body as multipart but in efficient way with zero allocation
+    pub async fn get_body_as_multipart_ef(
+        &mut self,
+        callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
+    ) -> Result<(), ()> {
         let mut getter = self.getter();
         let body = getter.get_body_by_mechanism(
             ParsingBodyMechanism::FormData
-        ).await ;
+        ).await;
 
         match body {
             Chunked(IBodyChunks::FormData(mut data)) => {
-                return data.on_field_detected(callback).await
-                    .map_err(|_|())
+                return data.on_field_detected(callback).await.map_err(|_| ())
             }
-            _=>{}
+            _ => {}
         }
         Err(())
     }
@@ -424,7 +425,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data|{
+                            |field,data,_is_last|{
                                 fu.push(field,data);
                                 Ok(None)
                             }
@@ -486,7 +487,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form
-                            .on_field_detected(|field, data| {
+                            .on_field_detected(|field, data, _is_last| {
 
                                 fu.push(field, data);
                                 Ok(None)
@@ -670,6 +671,13 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         sender.send_data_as_final_response(
             ResponseData::Slice(value.as_bytes())
         ).await
+    }
+
+
+    #[inline(always)]
+    pub async fn redirect_back(&mut self)->Result<(),()>{
+        let path = self.path().to_string();
+        return self.redirect(&path).await;
     }
 
     #[inline(always)]
@@ -941,24 +949,12 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     )->
         HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>
     {
-        #[cfg(feature = "lazy_response")]
-        {
-            return   HttpContext {
-                holder:None,protocol,peer:socket,
-                path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
-                thread_shared_struct:None,
-                lazy_response:None,
-                context_accessories:ContextAccessories::default()
-
-
-            }
-        }
         HttpContext {
             holder:None,protocol,peer:socket,
             path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
             thread_shared_struct:None,
+            lazy_response:None,
             context_accessories:ContextAccessories::default()
-
         }
     }
     #[cfg(not(feature = "lazy_response"))]
@@ -1048,7 +1044,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
     /// getting body as multipart but in efficient way with zero allocation
     pub async fn get_body_as_multipart_ef(&mut self,
-                                          callback: impl FnMut(& MultiPartFormDataField, & [u8]) -> FieldCallBackResult
+                                          callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
     )->Result<(),()>{
         let mut getter = self.getter();
         let body = getter.get_body_by_mechanism(
@@ -1128,7 +1124,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data|{
+                            |field,data,_is_last|{
                                 fu.push(field,data);
                                 Ok(None)
                             }
@@ -1187,7 +1183,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         let mut fu = FormDataAll::new();
 
                         if multipart_form
-                            .on_field_detected(|field, data| {
+                            .on_field_detected(|field, data, _is_last| {
                                 fu.push(field, data);
                                 Ok(None)
                             })
@@ -1380,6 +1376,13 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         ).await
     }
 
+
+
+    #[inline(always)]
+    pub async fn redirect_back(&mut self)->Result<(),()>{
+        let path = self.path().to_string();
+        return self.redirect(&path).await;
+    }
 
     /// for returning redirect response to the client
     pub async fn redirect(&mut self,url:&str)->Result<(),()>{

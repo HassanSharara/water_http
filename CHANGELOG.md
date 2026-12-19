@@ -1,3 +1,18 @@
+## [4.0.10] - 2026-12-02
+
+### ⚡ Improved
+
+- **Zero-Copy Async Callback Lifetimes (`FieldCallBackResult<'a>`):** Added lifetime parameter `'a` to `FieldCallBackResult<'a>` and updated `MultipartData::on_field_detected`, `HttpContext::get_body_as_multipart_ef`, and `BodyChunkedReader::on_chunk_detected` to use higher-ranked bounds (`for<'f> FnMut(..., &'f [u8], ...) -> FieldCallBackResult<'f>`). Async callbacks can now borrow incoming field headers and payload slices directly inside `Box::pin(async move { ... })` without copying bytes to satisfy a `'static` bound.
+- **Multipart Final-Segment Indicator (`bool`):** Added an `is_final_segment: bool` 3rd parameter to `MultipartData::on_field_detected` and `HttpContext::get_body_as_multipart_ef` callbacks (`(&'f MultiPartFormDataField<'f>, &'f [u8], bool)`), indicating whether the delivered slice is the final segment of the current multipart field.
+- **Conditional `Send` Bounds (`use_tokio_send`):** Gated `+ Send` bounds across `FieldCallBackResult<'a>`, `HandlingFormDataFuture`, `FileChunkEditCallback` (`FileRSender`), `CustomEncodingFuture` (`EncodingLogic::Custom`), `hidden_functions_builder!` (`MainHolderType`), and `mini` (`RequestHandler::Fut` / `serve` init future) so `Send` is only required when `use_tokio_send` is enabled.
+
+### 🐛 Bug Fixes
+
+- **Chunked Stream Callback Borrow Scope (`accept_transfer_chunked`):** Fixed borrow-checker conflicts in `h1_chunk_detecting_on_stream` by scoping `callback(...)` result matching directly so the future result is dropped before advancing/clearing `BodyReadingBuffer` or resetting chunk state.
+- **Combined Feature Initialization (`thread_shared_struct` + `lazy_response`):** Fixed `HttpContext::new` failing to compile when both `thread_shared_struct` and `lazy_response` features are enabled together by removing the unreachable fallback struct literal missing `lazy_response`.
+
+---
+
 ## [4.0.9] - 2026-11-26
 
 ### 🛡️ Security & Safety

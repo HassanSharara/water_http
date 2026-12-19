@@ -1,12 +1,17 @@
 use std::path::Path;
 use crate::server::WRITING_FILES_BUF_LEN;
 
+#[cfg(feature = "use_tokio_send")]
+pub type FileChunkEditCallback = Box<dyn FnMut(&mut [u8]) + Send>;
+#[cfg(not(feature = "use_tokio_send"))]
+pub type FileChunkEditCallback = Box<dyn FnMut(&mut [u8])>;
+
 /// helper struct to specify file sending response configurations
  pub struct FileRSender<'a>{
      pub path:&'a Path,
      pub buffer_size_for_reading_from_file_and_writing_to_stream:usize,
      pub range:Option<(Option<usize>,Option<usize>)>,
-     pub edit_each_chunk:Option<Box<dyn FnMut(&mut [u8] )+ Send >>,
+     pub edit_each_chunk:Option<FileChunkEditCallback>,
      /// for setting custom content disposition
      pub content_disposition:Option<String>
  }
@@ -32,7 +37,13 @@ impl <'a> FileRSender<'a> {
     }
 
     /// setting edit each chunk function to encode data or bitwise shifting or whatever you want
+    #[cfg(feature = "use_tokio_send")]
     pub fn set_edit_each_chunk(&mut self,callback:impl FnMut(&mut [u8]) + Send + 'static){
+        self.edit_each_chunk = Some(Box::new(callback));
+    }
+    /// setting edit each chunk function to encode data or bitwise shifting or whatever you want
+    #[cfg(not(feature = "use_tokio_send"))]
+    pub fn set_edit_each_chunk(&mut self,callback:impl FnMut(&mut [u8]) + 'static){
         self.edit_each_chunk = Some(Box::new(callback));
     }
     /// to initiate range bytes

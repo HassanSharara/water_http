@@ -55,7 +55,10 @@ impl<const H: usize, const Q: usize> CtxPtr<H, Q> {
 // ── Trait ─────────────────────────────────────────────────────────────────────
 
 pub trait RequestHandler<const H: usize, const Q: usize>: Send + Clone + 'static {
+    #[cfg(feature = "use_tokio_send")]
     type Fut: Future<Output = ()> + Send + 'static;
+    #[cfg(not(feature = "use_tokio_send"))]
+    type Fut: Future<Output = ()> + 'static;
     fn call(&self, ctx: CtxPtr<H, Q>) -> Self::Fut;
 }
 
@@ -64,6 +67,7 @@ pub trait RequestHandler<const H: usize, const Q: usize>: Send + Clone + 'static
 #[derive(Clone)]
 pub struct HandlerFn<F>(pub F);
 
+#[cfg(feature = "use_tokio_send")]
 impl<const H: usize, const Q: usize, F, Fut> RequestHandler<H, Q> for HandlerFn<F>
     where
         F: Fn(CtxPtr<H, Q>) -> Fut + Send + Clone + 'static,
@@ -76,7 +80,30 @@ impl<const H: usize, const Q: usize, F, Fut> RequestHandler<H, Q> for HandlerFn<
     }
 }
 
+#[cfg(not(feature = "use_tokio_send"))]
+impl<const H: usize, const Q: usize, F, Fut> RequestHandler<H, Q> for HandlerFn<F>
+    where
+        F: Fn(CtxPtr<H, Q>) -> Fut + Send + Clone + 'static,
+        Fut: Future<Output = ()> + 'static,
+{
+    type Fut = Fut;
+
+    fn call(&self, ctx: CtxPtr<H, Q>) -> Self::Fut {
+        (self.0)(ctx)
+    }
+}
+
 // ── serve ─────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "use_tokio_send")]
+pub trait MiniSend: Send {}
+#[cfg(feature = "use_tokio_send")]
+impl<T: Send + ?Sized> MiniSend for T {}
+
+#[cfg(not(feature = "use_tokio_send"))]
+pub trait MiniSend {}
+#[cfg(not(feature = "use_tokio_send"))]
+impl<T: ?Sized> MiniSend for T {}
 
 pub fn serve<const H: usize, const Q: usize, Hnd: RequestHandler<H, Q>,Init,TI>(
     conf: ServerConfigurations,
@@ -84,7 +111,7 @@ pub fn serve<const H: usize, const Q: usize, Hnd: RequestHandler<H, Q>,Init,TI>(
     thread_init:Option<Init>
 ) where
     Init: Fn() -> TI + Send + Sync + Clone + 'static,
-    TI:Future<Output=()> + Send + 'static {
+    TI: Future<Output = ()> + MiniSend + 'static {
     unsafe { STATIC_SERVER_CONFIGURATION = Some(conf); }
     let conf = super::get_server_config();
     let worker_threads = conf.worker_threads_count;

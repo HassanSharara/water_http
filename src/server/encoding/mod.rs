@@ -302,8 +302,13 @@ pub enum EncodingLogic{
     /// to never encode response
     None,
     /// when custom creating encoding logic
-    Custom(fn (&str,&[u8])->Pin<Box<dyn Future<Output=Result<EncodedData,()>> + Send>>)
+    Custom(fn (&str,&[u8])->CustomEncodingFuture)
 }
+
+#[cfg(feature = "use_tokio_send")]
+pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>> + Send>>;
+#[cfg(not(feature = "use_tokio_send"))]
+pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>>>>;
 
 
 impl EncodingLogic {

@@ -99,8 +99,8 @@ functions_builder!{
         let mut  body = context.getter();
         let b = body.get_body_by_mechanism(ParsingBodyMechanism::FormData).await;
         if let ParsingBodyResults::Chunked(IBodyChunks::FormData(mut m)) = b {
-            _=m.on_field_detected(|f,data|{
-                println!("field detected {:?} while data is {:?}",f.content_disposition_name(),String::from_utf8_lossy(data));
+            _=m.on_field_detected(|f,data,is_last|{
+                println!("field detected {:?} (is_last={is_last}) while data is {:?}",f.content_disposition_name(),String::from_utf8_lossy(data));
                 Ok(None)
             }).await;
             println!("sending response  ");

@@ -11,16 +11,16 @@ run_example() {
     cargo run --example $@ &
     CARGO_PID=$!
 
-    sleep 6
+    sleep 10
     echo "Stopping example processes..."
     pkill -P $CARGO_PID || true
     kill $CARGO_PID 2>/dev/null || true
     wait $CARGO_PID 2>/dev/null || true
 }
 
-run_example "all_post_requests"
-run_example "all_post_requests_shared --features thread_shared_struct"
-run_example "all_post_requests_shared_send_tls --features thread_shared_struct,use_tokio_send,support_tls"
+run_example "all_post_requests --features accept_transfer_chunked"
+run_example "all_post_requests_shared --features thread_shared_struct,accept_transfer_chunked"
+run_example "all_post_requests_shared_send_tls --features thread_shared_struct,accept_transfer_chunked,use_tokio_send,support_tls"
 run_example "cross_middlewares"
 run_example "cross_redirect"
 run_example "default"

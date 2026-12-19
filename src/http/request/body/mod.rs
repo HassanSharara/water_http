@@ -70,12 +70,17 @@ pub enum ParsingBodyResults<'a> {
     Err(WaterErrors<'a>),
 }
 
+#[cfg(feature = "use_tokio_send")]
+pub type HandlingFormDataFuture = Pin<Box<dyn Future<Output = HandlingFormDataResult> + Send>>;
+#[cfg(not(feature = "use_tokio_send"))]
+pub type HandlingFormDataFuture = Pin<Box<dyn Future<Output = HandlingFormDataResult>>>;
+
 impl<'a> ParsingBodyResults<'a> {
     pub async fn on_multipart_form_data_detect(
         payload: &'a [u8],
         mut on_detect: impl FnMut(
             Result<MultiPartFormDataField<'a>, &str>,
-        ) -> Pin<Box<dyn Future<Output = HandlingFormDataResult> + Send>>,
+        ) -> HandlingFormDataFuture,
     ) -> Result<(), &'a str> {
         let mut index: usize = 0;
         while index < payload.len() {

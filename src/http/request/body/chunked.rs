@@ -88,7 +88,7 @@ impl<'a> BodyChunkedReader<'a> {
 
      /// for polling chunks in order and efficient
      pub async fn on_chunk_detected(&mut self,
-        mut callback:impl FnMut(&Chunk,&[u8])->FieldCallBackResult
+        mut callback:impl for <'f> FnMut(&'f Chunk,&'f [u8])->FieldCallBackResult<'f>
      )->Result<(),()>{
          let max_allowed = crate::server::get_server_config().max_request_size;
          let chunk_index = &mut self.chunk_indexes_count;
@@ -354,7 +354,7 @@ async fn h1_chunk_detecting_on_stream(
     chunk_index:&mut usize,
     total_bytes:&mut usize,
     max_allowed:usize,
-    mut callback:impl FnMut(&Chunk,&[u8])->FieldCallBackResult,
+    mut callback:impl for<'f> FnMut(&'f Chunk,&'f[u8])->FieldCallBackResult<'f>,
     mut chunk: Option<Chunk>,
 )->Result<(),()>{
 
@@ -487,7 +487,7 @@ async fn h1_chunk_detecting_on_stream(
                 {
                     tracing::debug!("looking for new line in {:?}",String::from_utf8_lossy(data));
                 }
-                match find_new_line(data,chunk_oop.chunk_size  + 2 ) {
+                match find_new_line(data, chunk_oop.chunk_size + 2) {
                     Ok(op) => {
                         match op {
                             None => {
@@ -495,52 +495,50 @@ async fn h1_chunk_detecting_on_stream(
                                 if *total_bytes > max_allowed {
                                     return Err(());
                                 }
-                                match callback(chunk_oop,data) {
-                                    Ok(f)=>{
-                                        if let Some(f) = f {
-                                            if f.await.is_err() {
-                                                #[cfg(feature = "debugging")]
-                                                {
-                                                    tracing::error!("error while processing chunk future ");
-                                                }
-                                                return Err(())}
-                                        }
-                                        reader.clear();
-
+                                let ok = match callback(chunk_oop, data) {
+                                    Ok(Some(f)) => f.await.is_ok(),
+                                    Ok(None) => true,
+                                    Err(_) => false,
+                                };
+                                if !ok {
+                                    #[cfg(feature = "debugging")]
+                                    {
+                                        tracing::error!("error while processing chunk future ");
                                     }
-                                    Err(_)=> { return Err(())}
+                                    return Err(());
                                 }
+                                reader.clear();
                             }
                             Some(i) => {
                                 *total_bytes += i;
                                 if *total_bytes > max_allowed {
                                     return Err(());
                                 }
-                                match callback(chunk_oop,&data[..i]) {
-                                    Ok(future) => {
-                                        if let Some(future
-                                        ) = future {
-                                            if future.await.is_err()  { return Err(())}
-                                        }
-                                        if data.len() < i + 2 { return Err(()) }
-                                        else {reader.advance(i+2);}
-                                        chunk = None;
-                                    }
-                                    Err(_) => { return Err(())}
+                                let data_len = data.len();
+                                let ok = match callback(chunk_oop, &data[..i]) {
+                                    Ok(Some(f)) => f.await.is_ok(),
+                                    Ok(None) => true,
+                                    Err(_) => false,
+                                };
+                                if !ok || data_len < i + 2 {
+                                    return Err(());
                                 }
+                                reader.advance(i + 2);
+                                chunk = None;
                             }
                         }
                     }
                     Err(_) => {
                         #[cfg(feature = "debugging")]
                         {
-                            tracing::error!("failed to found new line while chunk_size = {} while data is {:?}",
-                                chunk_oop.chunk_size,
-                                 String::from_utf8_lossy(data)
-                            );
+                            tracing::error!(
+                "failed to found new line while chunk_size = {} while data is {:?}",
+                chunk_oop.chunk_size,
+                String::from_utf8_lossy(data)
+            );
                         }
-
-                        return Err(())}
+                        return Err(());
+                    }
                 }
             }
         }

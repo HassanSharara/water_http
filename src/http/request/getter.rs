@@ -87,7 +87,7 @@ impl <'a:'request,'request
                 );
                 let mut fields= FormDataAll::new();
                 if let Ok(_) = data.on_field_detected(
-                    |field,data|    {
+                    |field,data,_is_last|    {
                         fields
                             .push(
                                 field
@@ -447,7 +447,7 @@ impl<'a>   Http2Getter<'a> {
                 );
                 let mut fields= FormDataAll::new();
                 if let Ok(_) = data.on_field_detected(
-                    |field,data|    {
+                    |field,data,_is_last|    {
                         fields
                             .push(
                                 field
