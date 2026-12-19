@@ -1,4 +1,4 @@
-#![cfg(feature = "auto_encode_response")]
+// #![cfg(feature = "auto_encode_response")]
 use std::borrow::Cow;
 use std::future::Future;
 use std::io::Write;
@@ -7,7 +7,7 @@ use flate2::write::{GzEncoder,DeflateEncoder};
 /// for providing encoding configurations for response data
 #[derive(Debug)]
 pub struct EncodingConfigurations {
-    pub(crate) logic:EncodingLogic,
+    pub  logic:EncodingLogic,
     /// - this framework support encoding with all encoding algorithms
     /// ['zstd,Gzip,Deflate,Brotli'] so the response will be compressed with one of these
     /// algorithms depending on the threshold of the data you need to send
@@ -410,4 +410,139 @@ fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
         return  Some(res);
     }
     None
+}
+
+
+
+// ======================================================================
+// NEW: Decoder
+// ======================================================================
+
+/// default limit for decoded output (protection against decompression bombs)
+const DEFAULT_MAX_DECODED_SIZE: usize = 256 * 1024 * 1024;
+
+/// for decoding data that was encoded with one of the supported algorithms
+///
+/// it takes the bytes and the `Content-Encoding` header value (if any),
+/// checks whether the header contains a known algorithm and decodes the bytes with it
+///
+/// ```ignore
+/// let decoder = Decoder::new(&bytes, Some("gzip"));
+/// if let Some(plain) = decoder.decode() {
+///     // use plain
+/// }
+/// ```
+pub struct ContentDecoder<'a> {
+    data: &'a [u8],
+    content_encoding: Option<&'a str>,
+    max_size: usize,
+}
+
+impl<'a> ContentDecoder<'a> {
+
+    /// creating new [Decoder] from the encoded bytes and the `Content-Encoding` header value
+    pub fn new(data: &'a [u8], content_encoding: Option<&'a str>) -> Self {
+        Decoder {
+            data,
+            content_encoding,
+            max_size: DEFAULT_MAX_DECODED_SIZE,
+        }
+    }
+
+    /// for setting the maximum size of the decoded output
+    /// (decoding fails when the output would be larger)
+    pub fn set_max_size(mut self, max: usize) -> Self {
+        self.max_size = max;
+        self
+    }
+
+    /// checks the header and returns the known algorithm it contains
+    /// returns [None] when there is no header or no known algorithm in it
+    pub fn detect(&self) -> Option<EncodingLogic> {
+        let header = self.content_encoding?.to_lowercase();
+
+        if header.contains("br") {
+            Some(EncodingLogic::Brotli)
+        } else if header.contains("zstd") {
+            Some(EncodingLogic::Zstd)
+        } else if header.contains("gzip") {
+            Some(EncodingLogic::Gzip)
+        } else if header.contains("deflate") {
+            Some(EncodingLogic::Deflate)
+        } else if header.contains("lz4") {
+            Some(EncodingLogic::Lz4)
+        } else if header.contains("bzip2") {
+            Some(EncodingLogic::Bzip2)
+        } else if header.contains("snappy") {
+            Some(EncodingLogic::Snappy)
+        } else {
+            None
+        }
+    }
+
+    /// true when the header contains a known algorithm
+    #[inline(always)]
+    pub fn is_encoded(&self) -> bool {
+        self.detect().is_some()
+    }
+
+    /// decodes the bytes with the algorithm found in the header
+    /// returns [None] when no known algorithm was found, the data is corrupt,
+    /// or the output is bigger than the max size
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        let logic = self.detect()?;
+        match logic {
+            EncodingLogic::Zstd => zstd_decode(self.data, self.max_size),
+            EncodingLogic::Brotli => brotli_decode(self.data, self.max_size),
+            EncodingLogic::Gzip => gzip_decode(self.data, self.max_size),
+            EncodingLogic::Deflate => deflate_decode(self.data, self.max_size),
+            EncodingLogic::Lz4 => lz4_decode(self.data, self.max_size),
+            EncodingLogic::Bzip2 => b2zip_decode(self.data, self.max_size),
+            EncodingLogic::Snappy => snappy_decode(self.data, self.max_size),
+            _ => None,
+        }
+    }
+
+    /// like [Decoder::decode] but returns the original bytes untouched when
+    /// there is no known algorithm in the header
+    pub fn decode_or_original(&self) -> Option<Cow<'a, [u8]>> {
+        if self.is_encoded() {
+            self.decode().map(Cow::Owned)
+        } else {
+            Some(Cow::Borrowed(self.data))
+        }
+    }
+}
+
+/// reads everything from the reader but fails if more than `max` bytes are produced
+fn read_limited<R: Read>(reader: R, max: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = reader.take(max as u64 + 1);
+    if limited.read_to_end(&mut out).is_err() { return None }
+    if out.len() > max { return None }
+    Some(out)
+}
+
+fn gzip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(flate2::read::GzDecoder::new(data), max)
+}
+/// accepts zlib-wrapped deflate (what HTTP specifies) and raw deflate (what [deflate_encode] makes)
+fn deflate_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(flate2::read::ZlibDecoder::new(data), max)
+        .or_else(|| read_limited(flate2::read::DeflateDecoder::new(data), max))
+}
+fn zstd_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(zstd::stream::read::Decoder::new(data).ok()?, max)
+}
+fn brotli_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(brotli::Decompressor::new(data, 4096), max)
+}
+fn snappy_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(snap::read::FrameDecoder::new(data), max)
+}
+fn lz4_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(lz4::Decoder::new(data).ok()?, max)
+}
+fn b2zip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(bzip2::read::BzDecoder::new(data), max)
 }
