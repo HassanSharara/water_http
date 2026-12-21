@@ -166,7 +166,8 @@ impl  ConnectionStream {
                     debug!("{:?} connected without secure layer (tls)",self.address);
                 }
 
-                #[cfg(all(not(feature = "use_io_uring"),not(feature = "use_only_http1")))]
+                #[cfg(not(feature = "use_only_http1"))]
+                #[cfg(all(not(feature = "use_io_uring")))]
                 {
                     let mut preface :[u8;3]=[0;3];
                     _=stream.peek(&mut preface).await;
