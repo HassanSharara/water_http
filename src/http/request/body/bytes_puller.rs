@@ -61,32 +61,54 @@ impl <'a> BytesPuller <'a> {
                     if let Err(_) = callback(data) {
                         return  err
                     }
-                    return Ok(())
+                     Ok(())
                 } else {
                     let mut remaining = content_length;
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("callback on left bytes len {}",left_bytes.len());
+                    }
                     if let Err(_) = callback(left_bytes) {
                         return  err
                     }
+
                     remaining-=left_bytes.len();
-                    let mut counter = 0_usize;
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("remaining is {remaining}");
+                    }
                     loop {
-                        counter+=1;
-                        println!("loop here {counter}");
                         if remaining == 0 {
-                            println!("loop end {counter}");
                             return  Ok(())
                         }
                         h1.reading_buffer.reserve(remaining.min(
                             get_server_config().default_body_buffer_size
                         ));
 
-                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
+                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
+                            #[cfg(feature = "debugging")]
+                            {
+                                tracing::error!("calling from reading buffer has error");
+                            }
+                            return  err}
 
                         let data = h1.reading_buffer.chunk();
+                        #[cfg(feature = "debugging")]
+                        {
+                            tracing::info!("the red data from bytes puller is {} {:?}",
+                              data.len(),
+                                String::from_utf8_lossy(data)
+                            );
+                        }
                         let to_index = content_length.min(data.len());
+
                         if callback(&data[..to_index]).is_err() { return  err}
 
                         remaining-=remaining.min(data.len());
+                        #[cfg(feature = "debugging")]
+                        {
+                            tracing::info!("remaining is {remaining}");
+                        }
                         continue;
                     }
                     // let mut remaining = content_length;
