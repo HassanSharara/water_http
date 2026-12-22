@@ -77,6 +77,43 @@ impl <'a> BytesPuller <'a> {
                     {
                         tracing::debug!("remaining is {remaining}");
                     }
+                    // loop {
+                    //     if remaining == 0 {
+                    //         return  Ok(())
+                    //     }
+                    //     h1.reading_buffer.reserve(remaining.min(
+                    //         get_server_config().default_body_buffer_size
+                    //     ));
+                    //
+                    //     if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
+                    //         #[cfg(feature = "debugging")]
+                    //         {
+                    //             tracing::error!("calling from reading buffer has error");
+                    //         }
+                    //         return  err}
+                    //
+                    //     let data = h1.reading_buffer.chunk();
+                    //     #[cfg(feature = "debugging")]
+                    //     {
+                    //         tracing::info!("the red data from bytes puller is {} {:?}",
+                    //           data.len(),
+                    //             String::from_utf8_lossy(data)
+                    //         );
+                    //     }
+                    //     let to_index = content_length.min(data.len());
+                    //
+                    //     if callback(&data[..to_index]).is_err() { return  err}
+                    //
+                    //     remaining-=remaining.min(data.len());
+                    //     #[cfg(feature = "debugging")]
+                    //     {
+                    //         tracing::info!("remaining is {remaining}");
+                    //     }
+                    //     continue;
+                    // }
+
+
+                    // new version by me
                     loop {
                         if remaining == 0 {
                             return  Ok(())
@@ -100,17 +137,19 @@ impl <'a> BytesPuller <'a> {
                                 String::from_utf8_lossy(data)
                             );
                         }
-                        let to_index = content_length.min(data.len());
+                        let to_index = remaining.min(data.len());
 
                         if callback(&data[..to_index]).is_err() { return  err}
 
                         remaining-=remaining.min(data.len());
+                        h1.reading_buffer.advance(to_index);
                         #[cfg(feature = "debugging")]
                         {
                             tracing::info!("remaining is {remaining}");
                         }
                         continue;
                     }
+
                     // let mut remaining = content_length;
                     // if callback(left_bytes).is_err() { return err }
                     // remaining -= left_bytes.len();
