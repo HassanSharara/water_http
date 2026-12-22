@@ -68,9 +68,11 @@ impl <'a> BytesPuller <'a> {
                         return  err
                     }
                     remaining-=left_bytes.len();
+                    let mut lop = false;
                     loop {
-                        println!("loop here");
+                        println!("loop here {lop}");
                         if remaining == 0 {
+                            println!("loop end ");
                             return  Ok(())
                         }
                         h1.reading_buffer.reserve(remaining.min(
