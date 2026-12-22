@@ -63,24 +63,41 @@ impl <'a> BytesPuller <'a> {
                     }
                     return Ok(())
                 } else {
+                    // let mut remaining = content_length;
+                    // if let Err(_) = callback(left_bytes) {
+                    //     return  err
+                    // }
+                    // remaining-=left_bytes.len();
+                    // loop {
+                    //     if remaining == 0 {
+                    //         return  Ok(())
+                    //     }
+                    //     if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
+                    //
+                    //     let data = h1.reading_buffer.chunk();
+                    //     let to_index = content_length.min(data.len());
+                    //     if callback(&data[..to_index]).is_err() { return  err}
+                    //
+                    //     remaining-=remaining.min(data.len());
+                    //     continue;
+                    // }
                     let mut remaining = content_length;
-                    if let Err(_) = callback(left_bytes) {
-                        return  err
-                    }
-                    remaining-=left_bytes.len();
-                    loop {
-                        if remaining == 0 {
-                            return  Ok(())
-                        }
-                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
+                    if callback(left_bytes).is_err() { return err }
+                    remaining -= left_bytes.len();
 
+                    let mut seen = h1.reading_buffer.len();
+                    while remaining > 0 {
+                        match h1.reading_buffer.read_buf(h1.stream).await {
+                            Ok(0) | Err(_) => return err,
+                            Ok(_) => {}
+                        }
                         let data = h1.reading_buffer.chunk();
-                        let to_index = content_length.min(data.len());
-                        if callback(&data[..to_index]).is_err() { return  err}
-                        
-                        remaining-=remaining.min(data.len());
-                        continue;
+                        let take = remaining.min(data.len() - seen); // only the new bytes, capped
+                        if callback(&data[seen..seen + take]).is_err() { return err }
+                        remaining -= take;
+                        seen = data.len();
                     }
+                     Ok(())
                 }
             }
             StreamBytesPuller::H2(h2) => {
