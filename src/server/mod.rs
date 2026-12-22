@@ -373,7 +373,6 @@ async fn run_server_with_address<
             not(target_os = "cygwin"),
         ))]
         socket.set_reuseport(true).ok();
-
         socket.bind(socket_addr).expect("Bind failed");
         socket.listen(server_config.backlog).expect("Listen failed")
     };

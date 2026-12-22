@@ -25,9 +25,12 @@ lz4 = "1.28.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 snap = "1.1.2"
-tokio = { version = "1.53.1", features = ["full"] }
-tokio-rustls = {version = "0.26.4",optional = true}
-rustls = {version = "0.23.43" , optional = true}
+tokio = { version = "1.55.0", features = ["full"] }
+#tokio = { version = "1.53.1", features = ["full"] }
+tokio-rustls = {version = "0.26.6",optional = true}
+#tokio-rustls = {version = "0.26.4",optional = true}
+rustls = {version = "0.23.49" , optional = true}
+#rustls = {version = "0.23.43" , optional = true}
 rustls-pemfile = {version = "2.2.0" ,optional = true}
 tracing = {version = "0.1.44",optional = true}
 tracing-subscriber = {version = "0.3.23",optional = true,features = ["env-filter"]}
@@ -121,6 +124,8 @@ auto_encode_response = []
 enable_dynamic_body_cache = []
 on_accept_connection = []
 apply_serving_request_timeout = []
+never_close_connections = []
+close_if_not_keep_alive = []
 
 [dev-dependencies]
 askama = "0.14.0"

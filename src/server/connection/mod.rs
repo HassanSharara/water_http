@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use bytes::{Buf};
@@ -42,6 +43,25 @@ pub (crate) struct ConnectionStream {
 }
 
 
+
+pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let n = needle.len();
+    if haystack.len() < n {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .enumerate()
+        .any(|(i, window)| {
+            haystack.is_char_boundary(i)
+                && haystack.is_char_boundary(i + n)
+                && window.eq_ignore_ascii_case(needle.as_bytes())
+        })
+}
 impl  ConnectionStream {
 
     pub (crate) fn new(io:WaterStream,address:SocketAddr)->Self{
@@ -290,6 +310,8 @@ impl  ConnectionStream {
                 BodyReadingBuffer::new(er);
             let mut reading_buffer = rb;
             let mut response_buffer = wb;
+
+
             'main_loop: loop {
                 reserve_buf(&mut reading_buffer);
 
@@ -416,6 +438,38 @@ impl  ConnectionStream {
                                                      end.duration_since(t1)
                                             );
                                         }
+
+                                        #[cfg(not(feature = "never_close_connections"))]
+                                        {
+
+
+                                              let connection = context.get_from_headers("Connection").unwrap_or(
+                                                  Cow::Borrowed("")
+                                              );
+
+                                              #[cfg(not(feature = "close_if_not_keep_alive"))]
+                                              {
+                                                  if contains_ignore_ascii_case(connection.as_ref(),"Close") {
+                                                      if !response_buffer.is_empty() {
+                                                          _= handle_responding(&mut response_buffer,stream).await;
+                                                      }
+                                                      break 'main_loop;
+                                                  }
+                                              }
+
+                                              #[cfg(feature = "close_if_not_keep_alive")]
+                                              {
+                                                  if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
+                                                      if !response_buffer.is_empty() {
+                                                          _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+                                                      }
+                                                      break 'main_loop;
+                                                  }
+                                              }
+                                          }
+
+
+
 
                                         let content_length = context.content_length();
 
@@ -725,6 +779,35 @@ impl  ConnectionStream {
                                                    peer,
                                                    end.duration_since(t1)
                                           );
+                                      }
+
+                                      #[cfg(not(feature = "never_close_connections"))]
+                                      {
+
+
+                                          let connection = context.get_from_headers("Connection").unwrap_or(
+                                              Cow::Borrowed("")
+                                          );
+
+                                          #[cfg(not(feature = "close_if_not_keep_alive"))]
+                                          {
+                                              if crate::server::connection::contains_ignore_ascii_case(connection.as_ref(), "Close") {
+                                                  if !response_buffer.is_empty() {
+                                                      _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+                                                  }
+                                                  break 'main_loop;
+                                              }
+                                          }
+
+                                          #[cfg(feature = "close_if_not_keep_alive")]
+                                          {
+                                              if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
+                                                  if !response_buffer.is_empty() {
+                                                      _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+                                                  }
+                                                  break 'main_loop;
+                                              }
+                                          }
                                       }
 
                                       let content_length = context.content_length();
