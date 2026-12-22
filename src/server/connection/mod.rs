@@ -1136,6 +1136,7 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) async fn read_buf<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream) ->  tokio::io::Result<usize>
        {
+        // reserve_buf(&mut self.buffer);
         let res =  stream.read_buf(&mut self.buffer).await;
         if let Ok(s) = res {
             #[cfg(feature = "debugging")]

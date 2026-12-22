@@ -2,9 +2,9 @@
 use bytes::Buf;
 use h2::RecvStream;
 use http::Request;
-use crate::server::connection::BodyReadingBuffer;
+use crate::server::connection::{reserve_buf, BodyReadingBuffer};
 use crate::server::errors::{ServerError, WaterErrors};
-use crate::server::HttpStream;
+use crate::server::{get_server_config, HttpStream};
 
 pub (crate) enum StreamBytesPuller<'a> {
     H1(H1BytesPuller<'a>),
@@ -63,41 +63,47 @@ impl <'a> BytesPuller <'a> {
                     }
                     return Ok(())
                 } else {
-                    // let mut remaining = content_length;
-                    // if let Err(_) = callback(left_bytes) {
-                    //     return  err
-                    // }
-                    // remaining-=left_bytes.len();
-                    // loop {
-                    //     if remaining == 0 {
-                    //         return  Ok(())
-                    //     }
-                    //     if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
-                    //
-                    //     let data = h1.reading_buffer.chunk();
-                    //     let to_index = content_length.min(data.len());
-                    //     if callback(&data[..to_index]).is_err() { return  err}
-                    //
-                    //     remaining-=remaining.min(data.len());
-                    //     continue;
-                    // }
                     let mut remaining = content_length;
-                    if callback(left_bytes).is_err() { return err }
-                    remaining -= left_bytes.len();
-
-                    let mut seen = h1.reading_buffer.len();
-                    while remaining > 0 {
-                        match h1.reading_buffer.read_buf(h1.stream).await {
-                            Ok(0) | Err(_) => return err,
-                            Ok(_) => {}
-                        }
-                        let data = h1.reading_buffer.chunk();
-                        let take = remaining.min(data.len() - seen); // only the new bytes, capped
-                        if callback(&data[seen..seen + take]).is_err() { return err }
-                        remaining -= take;
-                        seen = data.len();
+                    if let Err(_) = callback(left_bytes) {
+                        return  err
                     }
-                     Ok(())
+                    remaining-=left_bytes.len();
+                    loop {
+                        if remaining == 0 {
+                            return  Ok(())
+                        }
+                        h1.reading_buffer.reserve(remaining.min(
+                            get_server_config().default_body_buffer_size
+                        ));
+
+                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
+
+                        let data = h1.reading_buffer.chunk();
+                        let to_index = content_length.min(data.len());
+                        if callback(&data[..to_index]).is_err() { return  err}
+
+                        remaining-=remaining.min(data.len());
+                        continue;
+                    }
+                    // let mut remaining = content_length;
+                    // if callback(left_bytes).is_err() { return err }
+                    // remaining -= left_bytes.len();
+                    //
+                    // let mut seen = h1.reading_buffer.len();
+                    // while remaining > 0 {
+                    //     h1.reading_buffer.reserve(remaining.min(get_server_config()
+                    //         .default_body_buffer_size));
+                    //     match h1.reading_buffer.read_buf(h1.stream).await {
+                    //         Ok(0) | Err(_) => return err,
+                    //         Ok(_) => {}
+                    //     }
+                    //     let data = h1.reading_buffer.chunk();
+                    //     let take = remaining.min(data.len() - seen); // only the new bytes, capped
+                    //     if callback(&data[seen..seen + take]).is_err() { return err }
+                    //     remaining -= take;
+                    //     seen = data.len();
+                    // }
+                    //  Ok(())
                 }
             }
             StreamBytesPuller::H2(h2) => {
