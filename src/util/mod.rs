@@ -5,6 +5,24 @@ pub fn find(original:&[u8], patter:&[u8]) ->Option<usize>{
     twoway::find_bytes(original,patter)
 }
 
+pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let n = needle.len();
+    if haystack.len() < n {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .enumerate()
+        .any(|(i, window)| {
+            haystack.is_char_boundary(i)
+                && haystack.is_char_boundary(i + n)
+                && window.eq_ignore_ascii_case(needle.as_bytes())
+        })
+}
 
 
 pub (crate) fn split<'bytes>(original:&'bytes [u8], patter:&[u8])->BytesSplit<'bytes>{

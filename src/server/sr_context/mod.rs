@@ -51,6 +51,8 @@ use water_http_utils::request::headers::HeaderValue;
 use crate::server::encoding::{ContentDecoder};
 pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
+#[cfg(feature = "accept_transfer_chunked")]
+use crate::util::contains_ignore_ascii_case;
 
 pub (crate) enum Protocol<'a,const HEADERS_COUNT:usize
     ,const PATH_QUERY_COUNT:usize>{
@@ -314,7 +316,37 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if self.body_bytes_holder.is_some() {
             return Ok(self.body_bytes_holder.as_ref())
         }
+
+        #[cfg(feature = "accept_transfer_chunked")]
+        {
+            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
+            {
+                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                }
+                let mut getter = self.getter();
+                let mut full_bytes = Vec::with_capacity(128);
+                if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
+                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    let handling_chunk = chunk_reader.on_chunk_detected(
+                        |chunk,data| {
+                            full_bytes.extend_from_slice(data);
+                            Ok(None)
+                        }
+                    ).await;
+                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    self.body_bytes_holder = Some(full_bytes);
+                    return Ok(self.body_bytes_holder.as_ref())
+                }
+
+
+            }
+        }
+
         let mut getter = self.getter();
+
+
+
         let puller = getter.get_body_by_mechanism(
             ParsingBodyMechanism::JustBytes
         ).await;
@@ -332,7 +364,6 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         return  Ok(self.body_bytes_holder.as_ref())
                     }
                 }
-
             }
             FullBody(body) => {
                 if let IBody::Bytes(body_bytes) = body {
@@ -1109,7 +1140,37 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if self.body_bytes_holder.is_some() {
             return Ok(self.body_bytes_holder.as_ref())
         }
+
+        #[cfg(feature = "accept_transfer_chunked")]
+        {
+            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
+            {
+                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                }
+                let mut getter = self.getter();
+                let mut full_bytes = Vec::with_capacity(128);
+                if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
+                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    let handling_chunk = chunk_reader.on_chunk_detected(
+                        |chunk,data| {
+                            full_bytes.extend_from_slice(data);
+                            Ok(None)
+                        }
+                    ).await;
+                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    self.body_bytes_holder = Some(full_bytes);
+                    return Ok(self.body_bytes_holder.as_ref())
+                }
+
+
+            }
+        }
+
         let mut getter = self.getter();
+
+
+
         let puller = getter.get_body_by_mechanism(
             ParsingBodyMechanism::JustBytes
         ).await;
@@ -1127,11 +1188,15 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         return  Ok(self.body_bytes_holder.as_ref())
                     }
                 }
-
             }
             FullBody(body) => {
                 if let IBody::Bytes(body_bytes) = body {
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("binary body bytes [] {:?}",String::from_utf8_lossy(body_bytes));
+                    }
                     self.body_bytes_holder = Some(body_bytes.to_vec());
+
                     return  Ok(self.body_bytes_holder.as_ref())
                 }
                 return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
@@ -1145,6 +1210,8 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         }
         return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
     }
+
+
 
     /// Returns the full request body, decompressed when the client compressed it.
     ///

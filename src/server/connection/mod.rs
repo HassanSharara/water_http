@@ -26,7 +26,7 @@ use crate::server::Http1Context;
 use crate::server::matcher::Matcher;
 #[cfg(all(not(feature = "use_only_http1"),not(feature = "use_io_uring")))]
 use crate::server::sr_context::{Http2Context};
-
+use crate::util::contains_ignore_ascii_case;
 
 pub enum WaterStream {
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
@@ -44,24 +44,6 @@ pub (crate) struct ConnectionStream {
 
 
 
-pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let n = needle.len();
-    if haystack.len() < n {
-        return false;
-    }
-    haystack
-        .as_bytes()
-        .windows(n)
-        .enumerate()
-        .any(|(i, window)| {
-            haystack.is_char_boundary(i)
-                && haystack.is_char_boundary(i + n)
-                && window.eq_ignore_ascii_case(needle.as_bytes())
-        })
-}
 impl  ConnectionStream {
 
     pub (crate) fn new(io:WaterStream,address:SocketAddr)->Self{
