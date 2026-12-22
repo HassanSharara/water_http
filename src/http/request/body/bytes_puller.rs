@@ -71,7 +71,7 @@ impl <'a> BytesPuller <'a> {
                     let mut counter = 0_usize;
                     loop {
                         counter+=1;
-                        println!("loop here {lop}");
+                        println!("loop here {counter}");
                         if remaining == 0 {
                             println!("loop end {counter}");
                             return  Ok(())
