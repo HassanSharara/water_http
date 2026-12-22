@@ -127,7 +127,14 @@ impl <'a> BytesPuller <'a> {
                             {
                                 tracing::error!("calling from reading buffer has error");
                             }
-                            return  err}
+                            return  err
+                        }
+                        match h1.reading_buffer.read_buf(h1.stream).await {
+                            Ok(0) | Err(_) => {
+                                return err
+                            }
+                            _ => {}
+                        }
 
                         let data = h1.reading_buffer.chunk();
                         #[cfg(feature = "debugging")]
@@ -138,9 +145,7 @@ impl <'a> BytesPuller <'a> {
                             );
                         }
                         let to_index = remaining.min(data.len());
-
-                        if callback(&data[..to_index]).is_err() { return  err}
-
+                        if callback(&data[..to_index]).is_err() { return err }
                         remaining-=remaining.min(data.len());
                         h1.reading_buffer.advance(to_index);
                         #[cfg(feature = "debugging")]
@@ -214,9 +219,9 @@ impl <'a> BytesPuller <'a> {
 
                 // If remaining is 0, we got everything perfectly.
                 if remaining == 0 {
-                    return Ok(());
+                     Ok(())
                 } else {
-                    return err;
+                     err
                 }
             }
         }

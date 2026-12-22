@@ -2,6 +2,7 @@
 - get_full_body_bytes function in context has been added to it a way of retreiving chunked transfer 
 - availability of closing connections and keeping it by features and default keep connection until close header comes on 
 - updates in the default buffer sizes and has been optimized to the highest performance 
+- fix bytes puller logic to handle as much as wanted bytes but not exceed the allowed ones
 
 ### ⚡ Improved
 
