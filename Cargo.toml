@@ -126,6 +126,7 @@ on_accept_connection = []
 apply_serving_request_timeout = []
 never_close_connections = []
 close_if_not_keep_alive = []
+encode_files = []
 
 [dev-dependencies]
 askama = "0.14.0"

@@ -1830,6 +1830,15 @@ macro_rules! response {
             _= $context.send_status_code_as_final_response(water_http::http::status_code::HttpStatusCode::NOT_FOUND).await;
         }
     };
+    ($context:ident file -> $res:expr  => |$n:ident| $bl:block ) => {
+        let mut sender = $context.sender();
+           let mut $n= water_http::http::FileRSender::new($res);
+           $bl
+            let sending_result= sender.send_file($n).await;
+           if !sending_result.is_success() {
+            _= $context.send_status_code_as_final_response(water_http::http::status_code::HttpStatusCode::NOT_FOUND).await;
+        }
+    };
 
      ($context:ident download -> $res:expr) => {
         let mut sender = $context.sender();

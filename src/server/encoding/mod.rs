@@ -1,12 +1,13 @@
 // #![cfg(feature = "auto_encode_response")]
-#[cfg(feature = "auto_encode_response")]
+
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 use std::borrow::Cow;
 use std::future::Future;
 use std::io::{Read};
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 use std::io::Write;
 use std::pin::Pin;
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 use flate2::write::{GzEncoder,DeflateEncoder};
 /// for providing encoding configurations for response data
@@ -24,9 +25,10 @@ pub struct EncodingConfigurations {
     pub threshold_for_encoding_response:usize,
 
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 impl EncodingConfigurations {
 
+    #[cfg(not(feature = "encode_files"))]
     #[inline]
     pub (crate) fn is_not_none(&self)->bool {self.logic.is_not_none()}
 
@@ -211,7 +213,7 @@ impl EncodingConfigurations {
                     if let Some(data) = data {
                         return Some(
                             EncodedData::new(
-                                EncodingLogic::Default,
+                                EncodingLogic::Deflate,
                                 data
                             )
                         )
@@ -315,14 +317,15 @@ pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>
 #[cfg(not(feature = "use_tokio_send"))]
 pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>>>>;
 
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 impl EncodingLogic {
 
+    #[cfg(not(feature = "encode_files"))]
     #[inline]
     pub (crate) fn is_not_none(&self)->bool{
         if let EncodingLogic::None = self {return false}
-        return  true
+          true
     }
 
 
@@ -350,7 +353,7 @@ pub struct EncodedData {
     pub data:Vec<u8>
 }
 
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 impl EncodedData {
 
@@ -361,17 +364,17 @@ impl EncodedData {
         }
     }
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 unsafe impl  Send for EncodedData {}
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 unsafe impl Send for EncodingLogic {}
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 unsafe impl Send for EncodingConfigurations {}
 
 
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn gzip_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = GzEncoder::new(Vec::new(),flate2::Compression::best());
@@ -379,7 +382,7 @@ fn gzip_encode(data:&[u8])->Option<Vec<u8>>{
     if let Ok(res) = encoder.finish() { return  Some(res)}
     None
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn deflate_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = DeflateEncoder::new(Vec::new(),flate2::Compression::best());
@@ -387,7 +390,7 @@ fn deflate_encode(data:&[u8])->Option<Vec<u8>>{
     if let Ok(res) = encoder.finish() { return  Some(res)}
     None
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn zstd_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder =
@@ -401,14 +404,14 @@ fn zstd_encode(data:&[u8])->Option<Vec<u8>>{
     }
     None
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn brotli_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
     if encoder.write_all(data).is_err() {return None}
     Some(encoder.into_inner())
  }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn snappy_encode(data:&[u8])->Option<Vec<u8>> {
     let mut encoder = snap::write::FrameEncoder::new(Vec::new());
@@ -418,7 +421,7 @@ fn snappy_encode(data:&[u8])->Option<Vec<u8>> {
     }
     return None;
 }
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn lz4_encode(data: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = lz4::EncoderBuilder::new().build(Vec::new()).expect("Failed to create LZ4 encoder");
@@ -428,7 +431,7 @@ fn lz4_encode(data: &[u8]) -> Option<Vec<u8>> {
     Some(compressed)
 }
 
-#[cfg(feature = "auto_encode_response")]
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = bzip2::write::BzEncoder::new(Vec::new(),bzip2::Compression::best());

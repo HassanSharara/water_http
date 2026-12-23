@@ -1,5 +1,7 @@
 #![allow(async_fn_in_trait)]
 
+#[cfg(feature = "encode_files")]
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::future::Future;
@@ -23,6 +25,8 @@ use crate::http::status_code::{HttpStatusCode as StatusCode, HttpStatusCode};
 use crate::server::connection::handle_responding;
 use crate::server::errors::{ServerError, WaterErrors};
 use crate::server::{ContextAccessories, Http1Context, WRITING_FILES_BUF_LEN};
+#[cfg(feature = "encode_files")]
+use crate::server::encoding::{EncodingConfigurations,EncodingLogic};
 
 #[cfg(feature = "auto_encode_response")]
 use crate::server::get_server_config;
@@ -276,6 +280,7 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
         self.send_data_as_final_response(ResponseData::Str(data)).await
     }
 
+    // new version for  encoding files
     #[cfg(not(feature = "use_io_uring"))]
     async fn send_file(&mut self,mut pc: FileRSender<'_>)-> SendingFileResults {
 
@@ -288,7 +293,7 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
         };
 
         #[cfg(feature = "use_io_uring")]
-            let mut file = match tokio_uring::fs::File::open(pc.path).await {
+        let mut file = match tokio_uring::fs::File::open(pc.path).await {
             Ok(f) => {f}
             Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
         };
@@ -297,6 +302,7 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
             Err(_) => { return SendingFileResults::ErrorWhileOpeningTheFile}
         };
         let  file_size  = meta.len() as usize;
+
         let file_name = match pc.path.file_name() {
             None => { return SendingFileResults::FileNotFound}
             Some(f) => {f}
@@ -304,6 +310,45 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
         let file_content_type = crate::util::content_type_from_file_path(&pc.path);
         let mut start = 0_usize;
         let mut end = file_size;
+
+        // ===== NEW: encoding =====
+        #[cfg(feature = "encode_files")]
+        if pc.range.is_none()
+            && pc.edit_each_chunk.is_none()
+            && file_size >= pc.file_size_should_encoded
+        {
+            if let Some(ae) = self.context.get_from_headers_as_str("Accept-Encoding") {
+                let Ok(bytes) = tokio::fs::read(pc.path).await else {
+                    return SendingFileResults::ReadingFileBytesError;
+                };
+                let mut conf = EncodingConfigurations::default();
+conf.set_logic(EncodingLogic::All);
+                if let Some(encoded) = conf.encode(Cow::Borrowed(ae), &bytes).await {
+                    self.send_status_code(HttpStatusCode::OK);
+                    self.handle_content_type_while_sending_file(&file_content_type,file_name,pc.content_disposition.as_ref());
+                    if let Some(d) = pc.content_disposition.as_ref() {
+                        self.set_header_ef("Content-Disposition",d);
+                    }
+                    self.set_header_ef("Content-Encoding",encoded.logic);
+                    self.set_header_ef("Vary","Accept-Encoding");
+                    let body: &[u8] = encoded.data.as_ref();
+                    self.set_header("Content-Length",body.len());
+
+                    if self.write_headers_and_get_ready().await.is_err() {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient;
+                    }
+                    let Some(stream) = self.send_stream.as_mut() else {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient;
+                    };
+                    // true = end of stream
+                    if stream.send_data(Bytes::copy_from_slice(body),true).is_err() {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient;
+                    }
+                    return SendingFileResults::Success;
+                }
+            }
+        }
+        // ===== END NEW =====
 
         // check if we need to send the whole file or just range of it
         match pc.range {
@@ -368,36 +413,44 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
             }
 
         }
-         SendingFileResults::Success
+        SendingFileResults::Success
     }
 
-
-    // #[cfg(feature = "use_io_uring")]
-    // async fn send_file(&mut self, mut pc: FileRSender<'_>) -> SendingFileResults {
-    //     // Open the file using tokio_uring's specialized File type
-    //     let file = match tokio_uring::fs::File::open(pc.path).await {
-    //         Ok(f) => f,
-    //         Err(_) => return SendingFileResults::ErrorWhileOpeningTheFile,
+    // this is my code
+    // #[cfg(not(feature = "use_io_uring"))]
+    // async fn send_file(&mut self,mut pc: FileRSender<'_>)-> SendingFileResults {
+    //
+    //
+    //     #[cfg(not(feature = "use_io_uring"))]
+    //     // preparing file
+    //     let mut file = match tokio::fs::File::open(pc.path).await {
+    //         Ok(f) => {f}
+    //         Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
     //     };
     //
-    //     // Since metadata() on tokio_uring::fs::File might be different or unavailable depending on versions,
-    //     // ensure your setup handles standard metadata conversion or use standard fs for stateless size checks:
-    //     let meta = match std::fs::metadata(pc.path) {
-    //         Ok(m) => m,
-    //         Err(_) => return SendingFileResults::ErrorWhileOpeningTheFile,
+    //     #[cfg(feature = "use_io_uring")]
+    //         let mut file = match tokio_uring::fs::File::open(pc.path).await {
+    //         Ok(f) => {f}
+    //         Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
     //     };
+    //     let meta = match file.metadata().await {
+    //         Ok(m) => {m}
+    //         Err(_) => { return SendingFileResults::ErrorWhileOpeningTheFile}
+    //     };
+    //     let  file_size  = meta.len() as usize;
     //
-    //     let file_size = meta.len() as usize;
+    //
+    //
+    //
     //     let file_name = match pc.path.file_name() {
-    //         None => return SendingFileResults::FileNotFound,
-    //         Some(f) => f,
+    //         None => { return SendingFileResults::FileNotFound}
+    //         Some(f) => {f}
     //     };
-    //
     //     let file_content_type = crate::util::content_type_from_file_path(&pc.path);
     //     let mut start = 0_usize;
     //     let mut end = file_size;
     //
-    //     // Check ranges
+    //     // check if we need to send the whole file or just range of it
     //     match pc.range {
     //         None => {
     //             self.send_status_code(HttpStatusCode::OK);
@@ -408,7 +461,7 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
     //                 (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream)
     //                     .min(file_size)
     //             });
-    //             if (end - start) == file_size {
+    //             if (end - start)  == file_size {
     //                 self.send_status_code(HttpStatusCode::OK);
     //             } else {
     //                 self.send_status_code(HttpStatusCode::PARTIAL_CONTENT);
@@ -416,67 +469,51 @@ impl<'a,'b,const H:usize,const Q:usize>  HttpSenderTrait for Http2Sender<'a,'b,H
     //         }
     //     }
     //
-    //     self.handle_content_type_while_sending_file(&file_content_type, file_name, pc.content_disposition.as_ref());
-    //
-    //     if end >= file_size { end = file_size; }
-    //     if end < start { end = (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream).min(file_size) }
-    //     if start == end || start > end || end > file_size {
-    //         return SendingFileResults::RangesNotSatisfied;
+    //     self.handle_content_type_while_sending_file(&file_content_type,file_name,pc.content_disposition.as_ref());
+    //     if end >= file_size { end = file_size;}
+    //     if end < start { end = (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream).min(file_size)}
+    //     if  start == end || start > end || end > file_size {
+    //         return SendingFileResults::RangesNotSatisfied
     //     }
-    //
-    //     let mut to_send = end - start;
+    //     let mut to_send = end - start  ;
     //     if to_send != file_size {
-    //         self.set_header("Content-Range", format!("bytes {start}-{}/{}", {end - 1}, file_size));
+    //         self.set_header("Content-Range",format!("bytes {start}-{}/{}",{end-1},file_size));
     //     }
-    //     self.set_header("Content-Length", to_send);
+    //     self.set_header("Content-Length",to_send);
+    //     if let Some(d) = pc.content_disposition.as_ref() {
+    //         self.set_header_ef("Content-Disposition",d);
+    //     }
+    //     if file.seek(SeekFrom::Start(start as u64)).await.is_err() {return SendingFileResults::RangesNotSatisfied}
+    //     let mut buffer = Vec::with_capacity(
+    //         WRITING_FILES_BUF_LEN.min(
+    //             to_send
+    //         )
+    //     );
     //
     //     if self.write_headers_and_get_ready().await.is_err() {
     //         return SendingFileResults::ErrorWhileSendingBytesToClient;
     //     }
-    //
-    //     // Initialize our tracking file offset instead of using .seek()
-    //     let mut current_offset = start as u64;
-    //
-    //     // Allocate the chunk buffer vector explicitly for tokio_uring
-    //     let buf_capacity = WRITING_FILES_BUF_LEN.min(to_send);
-    //     let mut buffer = vec![0u8; buf_capacity];
-    //
     //     while to_send > 0 {
-    //         let chunk_size = to_send.min(buffer.capacity());
-    //
-    //         // Resize buffer to represent the chunk slice target size safely
-    //         if buffer.len() != chunk_size {
-    //             buffer.resize(chunk_size, 0);
-    //         }
-    //
-    //         // tokio_uring uses positional ownership reads.
-    //         // .read_at() consumes the buffer vector and returns it in the tuple.
-    //         let (res, returned_buf) = file.read_at(buffer, current_offset).await;
-    //         buffer = returned_buf; // Re-claim the buffer ownership
-    //
-    //         match res {
-    //             Ok(0) => break, // EOF reached prematurely
+    //         buffer.clear();
+    //         match file.read_buf(&mut buffer).await {
     //             Ok(size) => {
     //                 let index = to_send.min(size);
-    //
     //                 if let Some(ref mut callback) = pc.edit_each_chunk {
     //                     callback(&mut buffer[..index]);
     //                 }
-    //
     //                 if self.write_custom_bytes(&buffer[..index]).await.is_err() {
-    //                     return SendingFileResults::ErrorWhileSendingBytesToClient;
+    //                     return SendingFileResults::ErrorWhileSendingBytesToClient
     //                 }
-    //
-    //                 current_offset += index as u64;
     //                 to_send -= index;
+    //                 continue;
     //             }
     //             Err(_) => {
-    //                 return SendingFileResults::ReadingFileBytesError;
+    //                 return  SendingFileResults::ReadingFileBytesError
     //             }
     //         }
-    //     }
     //
-    //     SendingFileResults::Success
+    //     }
+    //      SendingFileResults::Success
     // }
 
 
@@ -857,20 +894,21 @@ Http1Sender <'a,'context,HEADERS_COUNT,QUERY_COUNT>  {
         self.send_data_as_final_response(ResponseData::Str(data)).await
     }
 
+    // new version for  encoding files
     #[inline(always)]
     #[cfg(not(feature = "use_io_uring"))]
     async fn send_file(&mut self,mut pc: FileRSender<'_>)-> SendingFileResults {
 
 
         #[cfg(not(feature = "use_io_uring"))]
-            // preparing file
-            let mut file = match tokio::fs::File::open(pc.path).await {
+        // preparing file
+        let mut file = match tokio::fs::File::open(pc.path).await {
             Ok(f) => {f}
             Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
         };
 
         #[cfg(feature = "use_io_uring")]
-            let mut file = match tokio_uring::fs::File::open(pc.path).await {
+        let mut file = match tokio_uring::fs::File::open(pc.path).await {
             Ok(f) => {f}
             Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
         };
@@ -887,6 +925,38 @@ Http1Sender <'a,'context,HEADERS_COUNT,QUERY_COUNT>  {
         let file_content_type = crate::util::content_type_from_file_path(&pc.path);
         let mut start = 0_usize;
         let mut end = file_size;
+
+        // ===== NEW: encoding =====
+        #[cfg(feature = "encode_files")]
+        if pc.range.is_none()
+            && pc.edit_each_chunk.is_none()
+            && file_size >= pc.file_size_should_encoded
+        {
+            if let Some(ae) = self.context.request.headers().get_as_str("Accept-Encoding") {
+                let Ok(bytes) = tokio::fs::read(pc.path).await else {
+                    return SendingFileResults::ReadingFileBytesError;
+                };
+                let mut conf = EncodingConfigurations::default();
+conf.set_logic(EncodingLogic::All);
+                if let Some(encoded) = conf.encode(ae.into(), &bytes).await {
+                    self.send_status_code(HttpStatusCode::OK);
+                    self.handle_content_type_while_sending_file(&file_content_type,file_name,pc.content_disposition.as_ref());
+                    self.set_header_ef("Content-Encoding",encoded.logic);
+                    self.set_header_ef("Vary","Accept-Encoding");
+                    let body: &[u8] = encoded.data.as_ref();
+                    self.set_header("Content-Length",body.len());
+
+                    if self.flush().await.is_err()
+                        || self.write_bytes(b"\r\n").await.is_err()
+                        || self.write_bytes(body).await.is_err()
+                    {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient;
+                    }
+                    return SendingFileResults::Success;
+                }
+            }
+        }
+        // ===== END NEW =====
 
         // check if we need to send the whole file or just range of it
         match pc.range {
@@ -934,28 +1004,129 @@ Http1Sender <'a,'context,HEADERS_COUNT,QUERY_COUNT>  {
 
         while to_send > 0 {
             buffer.clear();
-           match file.read_buf(&mut buffer).await {
-               Ok(size) => {
-                   let index = to_send.min(size);
-                   if let Some(ref mut callback) = pc.edit_each_chunk {
-                       callback(&mut buffer[..index]);
-                   }
-                   if self.write_bytes(&buffer[..index]).await.is_err() {
-                       return SendingFileResults::ErrorWhileSendingBytesToClient
-                   }
-                   to_send -= index;
-                   continue;
-               }
-               Err(_) => {
-                   return  SendingFileResults::ReadingFileBytesError
-               }
-           }
+            match file.read_buf(&mut buffer).await {
+                Ok(size) => {
+                    let index = to_send.min(size);
+                    if let Some(ref mut callback) = pc.edit_each_chunk {
+                        callback(&mut buffer[..index]);
+                    }
+                    if self.write_bytes(&buffer[..index]).await.is_err() {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient
+                    }
+                    to_send -= index;
+                    continue;
+                }
+                Err(_) => {
+                    return  SendingFileResults::ReadingFileBytesError
+                }
+            }
 
         }
-         SendingFileResults::Success
+        SendingFileResults::Success
     }
 
 
+    // this is my code
+    // #[inline(always)]
+    // #[cfg(not(feature = "use_io_uring"))]
+    // async fn send_file(&mut self,mut pc: FileRSender<'_>)-> SendingFileResults {
+    //
+    //
+    //     #[cfg(not(feature = "use_io_uring"))]
+    //         // preparing file
+    //         let mut file = match tokio::fs::File::open(pc.path).await {
+    //         Ok(f) => {f}
+    //         Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
+    //     };
+    //
+    //     #[cfg(feature = "use_io_uring")]
+    //         let mut file = match tokio_uring::fs::File::open(pc.path).await {
+    //         Ok(f) => {f}
+    //         Err(_) => {return SendingFileResults::ErrorWhileOpeningTheFile}
+    //     };
+    //     let meta = match file.metadata().await {
+    //         Ok(m) => {m}
+    //         Err(_) => { return SendingFileResults::ErrorWhileOpeningTheFile}
+    //     };
+    //     let  file_size   = meta.len() as usize;
+    //
+    //     let file_name = match pc.path.file_name() {
+    //         None => { return SendingFileResults::FileNotFound}
+    //         Some(f) => {f}
+    //     };
+    //     let file_content_type = crate::util::content_type_from_file_path(&pc.path);
+    //     let mut start = 0_usize;
+    //     let mut end = file_size;
+    //
+    //     // check if we need to send the whole file or just range of it
+    //     match pc.range {
+    //         None => {
+    //             self.send_status_code(HttpStatusCode::OK);
+    //         }
+    //         Some(ranges) => {
+    //             start = ranges.0.unwrap_or(0);
+    //             end = ranges.1.unwrap_or({
+    //                 (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream)
+    //                     .min(file_size)
+    //             });
+    //             if (end - start)  == file_size {
+    //                 self.send_status_code(HttpStatusCode::OK);
+    //             } else {
+    //                 self.send_status_code(HttpStatusCode::PARTIAL_CONTENT);
+    //             }
+    //         }
+    //     }
+    //
+    //     self.handle_content_type_while_sending_file(&file_content_type,file_name,pc.content_disposition.as_ref());
+    //
+    //
+    //     if end >= file_size { end = file_size;}
+    //     if end < start { end = (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream).min(file_size)}
+    //
+    //     if  start == end || start > end || end > file_size {
+    //         return SendingFileResults::RangesNotSatisfied
+    //     }
+    //     let mut to_send = end - start  ;
+    //
+    //     if to_send != file_size {
+    //         self.set_header("Content-Range",format!("bytes {start}-{}/{}",{end-1},file_size));
+    //     }
+    //
+    //     self.set_header("Content-Length",to_send);
+    //
+    //     if file.seek(SeekFrom::Start(start as u64)).await.is_err() {return SendingFileResults::RangesNotSatisfied}
+    //     let mut buffer = Vec::with_capacity(
+    //         WRITING_FILES_BUF_LEN.min(
+    //             to_send
+    //         )
+    //     );
+    //     if self.flush().await.is_err() || self.write_bytes(b"\r\n").await.is_err() { return  SendingFileResults::ErrorWhileSendingBytesToClient}
+    //
+    //     while to_send > 0 {
+    //         buffer.clear();
+    //        match file.read_buf(&mut buffer).await {
+    //            Ok(size) => {
+    //                let index = to_send.min(size);
+    //                if let Some(ref mut callback) = pc.edit_each_chunk {
+    //                    callback(&mut buffer[..index]);
+    //                }
+    //                if self.write_bytes(&buffer[..index]).await.is_err() {
+    //                    return SendingFileResults::ErrorWhileSendingBytesToClient
+    //                }
+    //                to_send -= index;
+    //                continue;
+    //            }
+    //            Err(_) => {
+    //                return  SendingFileResults::ReadingFileBytesError
+    //            }
+    //        }
+    //
+    //     }
+    //      SendingFileResults::Success
+    // }
+
+
+    // new version for encoding files
     #[inline(always)]
     #[cfg(feature = "use_io_uring")]
     async fn send_file(&mut self, mut pc: FileRSender<'_>) -> SendingFileResults {
@@ -980,6 +1151,39 @@ Http1Sender <'a,'context,HEADERS_COUNT,QUERY_COUNT>  {
         let file_content_type = crate::util::content_type_from_file_path(&pc.path);
         let mut start = 0_usize;
         let mut end = file_size;
+
+        // ===== NEW: encoding =====
+        #[cfg(feature = "encode_files")]
+        if pc.range.is_none()
+            && pc.edit_each_chunk.is_none()
+            && file_size >= pc.file_size_should_encoded
+        {
+            if let Some(ae) = self.context.request.headers().get_as_str("Accept-Encoding") {
+                // blocking read of the whole file
+                let Ok(bytes) = std::fs::read(pc.path) else {
+                    return SendingFileResults::ReadingFileBytesError;
+                };
+                let mut conf = EncodingConfigurations::default();
+conf.set_logic(EncodingLogic::All);
+                if let Some(encoded) = conf.encode(ae.into(), &bytes).await {
+                    self.send_status_code(HttpStatusCode::OK);
+                    self.handle_content_type_while_sending_file(&file_content_type, file_name, pc.content_disposition.as_ref());
+                    self.set_header_ef("Content-Encoding", encoded.logic);
+                    self.set_header_ef("Vary", "Accept-Encoding");
+                    let body: &[u8] = encoded.data.as_ref();
+                    self.set_header("Content-Length", body.len());
+
+                    if self.flush().await.is_err()
+                        || self.write_bytes(b"\r\n").await.is_err()
+                        || self.write_bytes(body).await.is_err()
+                    {
+                        return SendingFileResults::ErrorWhileSendingBytesToClient;
+                    }
+                    return SendingFileResults::Success;
+                }
+            }
+        }
+        // ===== END NEW =====
 
         // Evaluate if range processing or a full response is expected
         match pc.range {
@@ -1065,14 +1269,125 @@ Http1Sender <'a,'context,HEADERS_COUNT,QUERY_COUNT>  {
 
         SendingFileResults::Success
     }
-    #[cfg(feature = "use_io_uring")]
-    #[inline(always)]
-    async fn flush(&mut self) -> Result<(),()>{
-        if handle_responding(unsafe{self.context.response_buffer.unsafe_clone()},self.context.stream).await.is_err() {
-            return Err(())
-        }
-        Ok(())
-    }
+
+    // this is my code
+    // #[inline(always)]
+    // #[cfg(feature = "use_io_uring")]
+    // async fn send_file(&mut self, mut pc: FileRSender<'_>) -> SendingFileResults {
+    //     // Open the file using tokio_uring's specialized stateless File type
+    //     let file = match tokio_uring::fs::File::open(pc.path).await {
+    //         Ok(f) => f,
+    //         Err(_) => return SendingFileResults::ErrorWhileOpeningTheFile,
+    //     };
+    //
+    //     // Leverage standard fs blocking metadata check safely before entering the hot loop
+    //     let meta = match std::fs::metadata(pc.path) {
+    //         Ok(m) => m,
+    //         Err(_) => return SendingFileResults::ErrorWhileOpeningTheFile,
+    //     };
+    //
+    //     let file_size = meta.len() as usize;
+    //     let file_name = match pc.path.file_name() {
+    //         None => return SendingFileResults::FileNotFound,
+    //         Some(f) => f,
+    //     };
+    //
+    //     let file_content_type = crate::util::content_type_from_file_path(&pc.path);
+    //     let mut start = 0_usize;
+    //     let mut end = file_size;
+    //
+    //     // Evaluate if range processing or a full response is expected
+    //     match pc.range {
+    //         None => {
+    //             self.send_status_code(HttpStatusCode::OK);
+    //         }
+    //         Some(ranges) => {
+    //             start = ranges.0.unwrap_or(0);
+    //             end = ranges.1.unwrap_or({
+    //                 (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream)
+    //                     .min(file_size)
+    //             });
+    //             if (end - start) == file_size {
+    //                 self.send_status_code(HttpStatusCode::OK);
+    //             } else {
+    //                 self.send_status_code(HttpStatusCode::PARTIAL_CONTENT);
+    //             }
+    //         }
+    //     }
+    //
+    //     self.handle_content_type_while_sending_file(&file_content_type, file_name, pc.content_disposition.as_ref());
+    //
+    //     if end >= file_size { end = file_size; }
+    //     if end < start { end = (start + pc.buffer_size_for_reading_from_file_and_writing_to_stream).min(file_size) }
+    //
+    //     if start == end || start > end || end > file_size {
+    //         return SendingFileResults::RangesNotSatisfied;
+    //     }
+    //
+    //     let mut to_send = end - start;
+    //
+    //     if to_send != file_size {
+    //         self.set_header("Content-Range", format!("bytes {start}-{}/{}", {end - 1}, file_size));
+    //     }
+    //
+    //     self.set_header("Content-Length", to_send);
+    //
+    //     // Flush HTTP headers to the connection buffer and write the protocol delimiter
+    //     if self.flush().await.is_err() || self.write_bytes(b"\r\n").await.is_err() {
+    //         return SendingFileResults::ErrorWhileSendingBytesToClient;
+    //     }
+    //
+    //     // Initialize positional tracker offset since io_uring is stateless
+    //     let mut current_offset = start as u64;
+    //
+    //     // Allocate block capacity for ownership transferring reads
+    //     let buf_capacity = WRITING_FILES_BUF_LEN.min(to_send);
+    //     let mut buffer = vec![0u8; buf_capacity];
+    //
+    //     while to_send > 0 {
+    //         let chunk_size = to_send.min(buffer.capacity());
+    //
+    //         if buffer.len() != chunk_size {
+    //             buffer.resize(chunk_size, 0);
+    //         }
+    //
+    //         // tokio_uring handles structural completion memory allocation via tuple ownership
+    //         let (res, returned_buf) = file.read_at(buffer, current_offset).await;
+    //         buffer = returned_buf; // Regain vector ownership safely
+    //
+    //         match res {
+    //             Ok(0) => break, // Premature End Of File encountered
+    //             Ok(size) => {
+    //                 let index = to_send.min(size);
+    //
+    //                 if let Some(ref mut callback) = pc.edit_each_chunk {
+    //                     callback(&mut buffer[..index]);
+    //                 }
+    //
+    //                 // Push chunk out through Http1Sender's low-level stream handler
+    //                 if self.write_bytes(&buffer[..index]).await.is_err() {
+    //                     return SendingFileResults::ErrorWhileSendingBytesToClient;
+    //                 }
+    //
+    //                 current_offset += index as u64;
+    //                 to_send -= index;
+    //             }
+    //             Err(_) => {
+    //                 return SendingFileResults::ReadingFileBytesError;
+    //             }
+    //         }
+    //     }
+    //
+    //     SendingFileResults::Success
+    // }
+    // #[cfg(feature = "use_io_uring")]
+    // #[inline(always)]
+    // async fn flush(&mut self) -> Result<(),()>{
+    //     if handle_responding(unsafe{self.context.response_buffer.unsafe_clone()},self.context.stream).await.is_err() {
+    //         return Err(())
+    //     }
+    //     Ok(())
+    // }
 
     #[inline(always)]
     #[cfg(not(feature = "use_io_uring"))]
