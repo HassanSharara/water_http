@@ -25,6 +25,7 @@ pub fn generate_tls_configurations(config:&TLSCertificate)->Result<rustls::serve
 
              if let Ok(mut config) = config {
                  config.alpn_protocols.push(b"h2".to_vec());
+                 config.alpn_protocols.push(b"http/1.1".to_vec());
                  return Ok(config);
              }
        }
