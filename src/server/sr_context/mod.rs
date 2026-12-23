@@ -824,29 +824,70 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     //     HttpGetter::new(&mut self.protocol)
     // }
 
+
+
+    /// None: no usable range, send the whole file
+    /// Some(Err): answer 416
+    /// Some(Ok((start, end))): end is exclusive
+    fn parse_range(header: &str, size: usize) -> Option<Result<(usize, usize), ()>> {
+        let (a, b) = header.strip_prefix("bytes=")?.split_once('-')?;
+        if a.is_empty() {
+            // bytes=-5 means the last 5 bytes
+            let n: usize = b.parse().ok()?;
+            return Some(if n == 0 { Err(()) } else { Ok((size.saturating_sub(n), size)) });
+        }
+        let start: usize = a.parse().ok()?;
+        let end = if b.is_empty() {
+            size
+        } else {
+            let last: usize = b.parse().ok()?;
+            if last < start { return None; }
+            last.saturating_add(1).min(size)
+        };
+        Some(if start >= size { Err(()) } else { Ok((start, end)) })
+    }
     #[inline(always)]
     /// for sending files this function auto support for sending videos
     pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
         if !file.path.exists() { return SendingFileResults::FileNotFound}
-        let range = self.get_from_headers("Range");
-        if let Some(range) = range {
-            let mut range = range.split("=").last().unwrap_or("").split("-");
-            let mut start = None;
-            let mut end = None;
-            if let Some(s) = range.next() {
-                if let Ok(s) = s.parse::<usize>() {
-                    start = Some(s);
+        // let range = self.get_from_headers("Range");
+        // if let Some(range) = range {
+        //     let mut range = range.split("=").last().unwrap_or("").split("-");
+        //     let mut start = None;
+        //     let mut end = None;
+        //     if let Some(s) = range.next() {
+        //         if let Ok(s) = s.parse::<usize>() {
+        //             start = Some(s);
+        //         }
+        //     } else {}
+        //     if let Some(e) = range.next() {
+        //         if let Ok(e) = e.parse::<usize>() {
+        //             end = Some(e);
+        //         }
+        //     }
+        //     file.set_bytes_range(start,end);
+        //
+        // }
+        let size = match tokio::fs::metadata(file.path).await {
+            Ok(meta) => meta.len() as usize,
+            Err(_) => return SendingFileResults::FileNotFound,
+        };
+        // keep a range that the handler has already set
+        if file.range.is_none() {
+            let range = self
+                .get_from_headers("Range")
+                .and_then(|h| Self::parse_range(&h, size));
+            match range {
+                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
+                Some(Err(())) => {
+                    _ = self
+                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                        .await;
+                    return SendingFileResults::RangesNotSatisfied;
                 }
-            } else {}
-            if let Some(e) = range.next() {
-                if let Ok(e) = e.parse::<usize>() {
-                    end = Some(e);
-                }
+                None => {}
             }
-            file.set_bytes_range(start,end);
-
         }
-
             let mut  sender = self.sender();
 
             return sender.send_file(file).await;
@@ -1652,25 +1693,47 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// this function auto support for sending videos
     pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
         if !file.path.exists() { return SendingFileResults::FileNotFound}
-        let range = self.get_from_headers("Range");
-        if let Some(range) = range {
-            let mut range = range.split("=").last().unwrap_or("").split("-");
-            let mut start = None;
-            let mut end = None;
-            if let Some(s) = range.next() {
-                if let Ok(s) = s.parse::<usize>() {
-                    start = Some(s);
+        // let range = self.get_from_headers("Range");
+        // if let Some(range) = range {
+        //     let mut range = range.split("=").last().unwrap_or("").split("-");
+        //     let mut start = None;
+        //     let mut end = None;
+        //     if let Some(s) = range.next() {
+        //         if let Ok(s) = s.parse::<usize>() {
+        //             start = Some(s);
+        //         }
+        //     } else {}
+        //     if let Some(e) = range.next() {
+        //         if let Ok(e) = e.parse::<usize>() {
+        //             end = Some(e);
+        //         }
+        //     }
+        //     file.set_bytes_range(start,end);
+        //
+        // }
+        let size = match tokio::fs::metadata(file.path).await {
+            Ok(meta) => meta.len() as usize,
+            Err(_) => return SendingFileResults::FileNotFound,
+        };
+        // keep a range that the handler has already set
+        if file.range.is_none() {
+            let range = self
+                .get_from_headers("Range")
+                .and_then(|h| Self::parse_range(&h, size));
+            match range {
+                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
+                Some(Err(())) => {
+                    _ = self
+                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                        .await;
+                    return SendingFileResults::RangesNotSatisfied;
                 }
-            } else {}
-            if let Some(e) = range.next() {
-                if let Ok(e) = e.parse::<usize>() {
-                    end = Some(e);
-                }
+                None => {}
             }
-            file.set_bytes_range(start,end);
         }
         let mut  sender = self.sender();
-        sender.send_file(file).await
+
+        return sender.send_file(file).await;
     }
 
 
