@@ -53,7 +53,7 @@ pub use crate::server::sr_context::context_accessories::{ContextAccessories, Hea
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::util::contains_ignore_ascii_case;
-
+use crate::util::parse_range;
 pub (crate) enum Protocol<'a,const HEADERS_COUNT:usize
     ,const PATH_QUERY_COUNT:usize>{
     #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
@@ -829,23 +829,6 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// None: no usable range, send the whole file
     /// Some(Err): answer 416
     /// Some(Ok((start, end))): end is exclusive
-    fn parse_range(header: &str, size: usize) -> Option<Result<(usize, usize), ()>> {
-        let (a, b) = header.strip_prefix("bytes=")?.split_once('-')?;
-        if a.is_empty() {
-            // bytes=-5 means the last 5 bytes
-            let n: usize = b.parse().ok()?;
-            return Some(if n == 0 { Err(()) } else { Ok((size.saturating_sub(n), size)) });
-        }
-        let start: usize = a.parse().ok()?;
-        let end = if b.is_empty() {
-            size
-        } else {
-            let last: usize = b.parse().ok()?;
-            if last < start { return None; }
-            last.saturating_add(1).min(size)
-        };
-        Some(if start >= size { Err(()) } else { Ok((start, end)) })
-    }
     #[inline(always)]
     /// for sending files this function auto support for sending videos
     pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
@@ -876,7 +859,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if file.range.is_none() {
             let range = self
                 .get_from_headers("Range")
-                .and_then(|h| Self::parse_range(&h, size));
+                .and_then(|h| parse_range(&h, size));
             match range {
                 Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
                 Some(Err(())) => {
@@ -1719,7 +1702,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if file.range.is_none() {
             let range = self
                 .get_from_headers("Range")
-                .and_then(|h| Self::parse_range(&h, size));
+                .and_then(|h| parse_range(&h, size));
             match range {
                 Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
                 Some(Err(())) => {

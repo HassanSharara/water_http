@@ -35,6 +35,24 @@ pub (crate) fn split<'bytes>(original:&'bytes [u8], patter:&[u8])->BytesSplit<'b
     return split
 }
 
+pub fn parse_range(header: &str, size: usize) -> Option<Result<(usize, usize), ()>> {
+    let (a, b) = header.strip_prefix("bytes=")?.split_once('-')?;
+    if a.is_empty() {
+        // bytes=-5 means the last 5 bytes
+        let n: usize = b.parse().ok()?;
+        return Some(if n == 0 { Err(()) } else { Ok((size.saturating_sub(n), size)) });
+    }
+    let start: usize = a.parse().ok()?;
+    let end = if b.is_empty() {
+        size
+    } else {
+        let last: usize = b.parse().ok()?;
+        if last < start { return None; }
+        last.saturating_add(1).min(size)
+    };
+    Some(if start >= size { Err(()) } else { Ok((start, end)) })
+}
+
 /// for implementing splitting functions to custom data flow
 pub  struct BytesSplit<'a> {
     first:Option<&'a [u8]>,
