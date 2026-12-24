@@ -1,18 +1,23 @@
 ## [4.0.10] - 2026-12-02
-- get_full_body_bytes function in context has been added to it a way of retreiving chunked transfer 
-- availability of closing connections and keeping it by features and default keep connection until close header comes on 
-- updates in the default buffer sizes and has been optimized to the highest performance 
-- fix bytes puller logic to handle as much as wanted bytes but not exceed the allowed ones
-- adding auto solve conflicts function in context so you could use it with general middleware to handle conflicts in all requests
-- fixing handling chunks when incoming request has transfer-chunked header 
+
+### 🚀 Added
+
+- **Full Request Body Access:** Added `HttpContext::get_body_full_bytes` to read the complete request body, including chunked transfer-encoded bodies.
+- **Automatic Request Conflict Handling:** Added `HttpContext::auto_solve_conflicts` so middleware can detect conflicting request framing and send the appropriate error response.
 
 ### ⚡ Improved
+
+- **Connection Lifecycle Controls:** Added the `never_close_connections` and `close_if_not_keep_alive` features. By default, connections close when the request includes `Connection: close`; the features provide alternative close policies.
+- **Buffer Sizing:** Updated the default buffer sizes for improved request-processing performance.
+- **Bounded Byte Pulling:** Updated the bytes puller to return the requested amount without exceeding the available or permitted bytes.
+
+### 🐛 Bug Fixes
+
+- Fixed handling of requests that use `Transfer-Encoding: chunked`.
 
 - **Zero-Copy Async Callback Lifetimes (`FieldCallBackResult<'a>`):** Added lifetime parameter `'a` to `FieldCallBackResult<'a>` and updated `MultipartData::on_field_detected`, `HttpContext::get_body_as_multipart_ef`, and `BodyChunkedReader::on_chunk_detected` to use higher-ranked bounds (`for<'f> FnMut(..., &'f [u8], ...) -> FieldCallBackResult<'f>`). Async callbacks can now borrow incoming field headers and payload slices directly inside `Box::pin(async move { ... })` without copying bytes to satisfy a `'static` bound.
 - **Multipart Final-Segment Indicator (`bool`):** Added an `is_final_segment: bool` 3rd parameter to `MultipartData::on_field_detected` and `HttpContext::get_body_as_multipart_ef` callbacks (`(&'f MultiPartFormDataField<'f>, &'f [u8], bool)`), indicating whether the delivered slice is the final segment of the current multipart field.
 - **Conditional `Send` Bounds (`use_tokio_send`):** Gated `+ Send` bounds across `FieldCallBackResult<'a>`, `HandlingFormDataFuture`, `FileChunkEditCallback` (`FileRSender`), `CustomEncodingFuture` (`EncodingLogic::Custom`), `hidden_functions_builder!` (`MainHolderType`), and `mini` (`RequestHandler::Fut` / `serve` init future) so `Send` is only required when `use_tokio_send` is enabled.
-
-### 🐛 Bug Fixes
 
 - **Chunked Stream Callback Borrow Scope (`accept_transfer_chunked`):** Fixed borrow-checker conflicts in `h1_chunk_detecting_on_stream` by scoping `callback(...)` result matching directly so the future result is dropped before advancing/clearing `BodyReadingBuffer` or resetting chunk state.
 - **Combined Feature Initialization (`thread_shared_struct` + `lazy_response`):** Fixed `HttpContext::new` failing to compile when both `thread_shared_struct` and `lazy_response` features are enabled together by removing the unreachable fallback struct literal missing `lazy_response`.

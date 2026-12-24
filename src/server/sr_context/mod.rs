@@ -1254,7 +1254,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// for making a less ram usage for better performance
     pub fn getter<'f>(&'f mut self)->HttpGetter<'f,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
         match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {HttpGetter::H2(h2.getter())}
             Protocol::Http1(h1) => {HttpGetter::H1(h1.getter())}
         }
@@ -1762,7 +1762,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// it is very fast and memory safe function ,and it has zero allocation for data
     pub fn get_from_headers_as_bytes(&self,key:&str)->Option<&[u8]>{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 return  h2.get_from_headers(key)
             }
@@ -1804,7 +1804,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// else it's returning [None]
     pub fn content_length(&mut self) ->Option<&usize>{
         match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 h2.content_length()
             }
@@ -1823,7 +1823,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting sender for sending all types of data to client
     pub fn sender(&mut self)->HttpSender<'_,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
         return match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 HttpSender::H2(Http2Sender::new(h2,&mut self.context_accessories))
             }
@@ -1982,7 +1982,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting the path from incoming request
     pub fn path(&self)->&str{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 let ref request = h2.request_batch.0;
                 request.uri().path()
@@ -1997,7 +1997,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting incoming request method
     pub fn method(&self)->&str{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 let ref request = h2.request_batch.0;
                 request.method().as_str()
@@ -2027,7 +2027,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// here you can get id value using this method
     pub  fn get_from_path_query(&self,key:&str)->Option<Cow<'_,str>>{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 if let Some(pq)  = h2.path_query.as_ref() {
                     if let Some(v) = pq.get(key){

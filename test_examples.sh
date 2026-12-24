@@ -35,7 +35,7 @@ run_example "mini_server --features mini"
 run_example "path_params"
 run_example "public_files_serving"
 run_example "redirect"
-run_example "sending_files"
+run_example "sending_files --features encode_files"
 run_example "uploading_files"
 run_example "on_accept_connection --features on_accept_connection"
 

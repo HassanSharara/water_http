@@ -58,7 +58,7 @@ urlencoding = "2.1.3"
 [[bin]]
 name = "io_uring"
 path = "src/io_uring_run.rs"
-required-features = ["use_io_uring"]
+required-features = ["use_io_uring", "thread_shared_struct"]
 
 [[bin]]
 name = "water_http"
