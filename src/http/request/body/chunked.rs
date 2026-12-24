@@ -1,11 +1,9 @@
 #[cfg(feature = "accept_transfer_chunked")]
 use bytes::{Buf, Bytes};
 #[cfg(feature = "accept_transfer_chunked")]
-use crate::http::request::{FieldCallBackResult, H1StreamHolder, MultipartStreamHolder};
+use crate::http::request::{FieldCallBackResult, MultipartStreamHolder};
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::server::connection::BodyReadingBuffer;
-#[cfg(feature = "accept_transfer_chunked")]
-use crate::util::hex_bytes_to_usize;
 
 
 #[cfg(feature = "accept_transfer_chunked")]
@@ -14,18 +12,14 @@ pub type BodyChunksReadingResult = Result<Bytes,()>;
 
 /// incoming body chunked bytes
 #[cfg(feature = "accept_transfer_chunked")]
-
 /// for handling multipart from data in both protocols http1 and http2
 pub struct BodyChunkedReader<'a> {
     stream_holder:MultipartStreamHolder<'a>,
     reading_buffer:&'a mut BodyReadingBuffer,
     chunk_indexes_count:usize,
-    #[cfg(feature = "accept_transfer_chunked")]
     original_left_bytes_length:usize,
-    #[cfg(feature = "accept_transfer_chunked")]
     to_advance_bytes: &'a mut Option<usize>,
     total_bytes_received: usize,
-    // remaining:usize,
 }
 
 
@@ -37,531 +31,294 @@ pub struct  Chunk {
     pub chunk_size:usize
 }
 
-
-
-
 #[cfg(feature = "accept_transfer_chunked")]
-
 macro_rules! try_call_back {
     ($callback:expr,$chunk:expr,$data:expr) => {
         match $callback($chunk,$data) {
-
-                                   Err(_) => {return Err(())}
-                                   Ok(future) => {
-                                       if let Some(future) = future {
-                                           if future.await.is_err() {return Err(())}
-                                       }
-                                   }
-
-                               }
+            Err(_) => {return Err(())}
+            Ok(future) => {
+                if let Some(future) = future {
+                    if future.await.is_err() {return Err(())}
+                }
+            }
+        }
     };
 }
-#[cfg(feature = "accept_transfer_chunked")]
 
+#[cfg(feature = "accept_transfer_chunked")]
 impl<'a> BodyChunkedReader<'a> {
 
-
-
     /// for creating new [BodyChunkedReader]
-     pub (crate) fn new(
-         stream_holder:MultipartStreamHolder<'a>,
-         reading_buffer:&'a mut BodyReadingBuffer,
-         #[cfg(feature = "accept_transfer_chunked")]
-         to_advance_bytes:&'a mut Option<usize>
-     )->BodyChunkedReader<'a>{
-         BodyChunkedReader {
-
-             reading_buffer,
-             chunk_indexes_count:0,
-             #[cfg(feature = "accept_transfer_chunked")]
-             original_left_bytes_length:match &stream_holder {
-                 MultipartStreamHolder::H1(holder) => { holder.left_bytes.len() }
-                 MultipartStreamHolder::H2(_) => {0}
-             },
-             #[cfg(feature = "accept_transfer_chunked")]
-             to_advance_bytes,
-             stream_holder,
-             total_bytes_received: 0,
-         }
-     }
-
-
-     /// for polling chunks in order and efficient
-     pub async fn on_chunk_detected(&mut self,
-        mut callback:impl FnMut(&Chunk,&[u8])->FieldCallBackResult
-     )->Result<(),()>{
-         let max_allowed = crate::server::get_server_config().max_request_size;
-         let chunk_index = &mut self.chunk_indexes_count;
-         let total_bytes = &mut self.total_bytes_received;
-         match &mut self.stream_holder {
-             MultipartStreamHolder::H1(holder) => {
-                 let mut chunk:Option<Chunk> = None;
-                 loop {
-
-                     match &chunk {
-                         None => {
-                             return  match find_new_line(holder.left_bytes,16) {
-                                 Ok(index_option) => {
-                                     #[cfg(feature = "debugging")]
-                                     {
-                                         tracing::debug!("trying to find chunk on {:?}",index_option)
-                                     }
-                                      match index_option {
-                                         None => {
-                                             #[cfg(feature = "debugging")]
-                                             {
-                                                 tracing::debug!("the left data is {}",String::from_utf8_lossy(holder.left_bytes));
-                                             }
-                                             self.reading_buffer.extend_from_slice(holder.left_bytes);
-                                             holder.left_bytes = &[];
-                                             h1_chunk_detecting_on_stream(
-                                                 holder,
-                                                 self.reading_buffer,
-                                                 chunk_index,
-                                                 total_bytes,
-                                                 max_allowed,
-                                                 &mut callback,
-                                                 chunk
-                                             ).await
-                                         }
-                                         Some(i) => {
-
-                                             let chunk_size = hex_bytes_to_usize(&holder.left_bytes[..i]);
-                                             if let Some(chunk_size) = chunk_size {
-                                                 #[cfg(feature = "debugging")]
-                                                 {
-                                                     tracing::debug!("chunk size is {}",chunk_size)
-                                                 }
-                                                 chunk = Some(Chunk { index: *chunk_index, chunk_size });
-
-                                                 *chunk_index += 1;
-                                                 if i + 2 >= holder.left_bytes.len() {
-                                                     holder.left_bytes = &[];
-                                                     return h1_chunk_detecting_on_stream(
-                                                         holder,
-                                                         self.reading_buffer,
-                                                         chunk_index,
-                                                         total_bytes,
-                                                         max_allowed,
-                                                         &mut callback,
-                                                         chunk
-                                                     ).await;
-                                                 }
-                                                 holder.left_bytes = &holder.left_bytes[i+2..];
-                                                 #[cfg(feature = "debugging")]
-                                                 {
-                                                     tracing::debug!("data after advanced {}",
-                                                       String::from_utf8_lossy(holder.left_bytes)
-                                                     )
-                                                 }
-                                                 continue;
-                                             }
-                                             Err(())
-                                         }
-                                     }
-                                 }
-                                 Err(_) => {  Err(())}
-                             }
-                         }
-                         Some(chunk_op) => {
-                             if chunk_op.chunk_size == 0 {
-                                 #[cfg(feature = "debugging")]{
-                                     println!("the last chunk payload {:?}",
-                                       String::from_utf8_lossy(holder.left_bytes)
-                                     )
-                                 }
-                                 return match find_new_line(holder.left_bytes, 4) {
-                                     Ok(index_option) => {
-                                         match index_option {
-                                             None => {
-
-                                                 h1_chunk_detecting_on_stream(
-                                                     holder,
-                                                     self.reading_buffer,
-                                                     chunk_index,
-                                                     total_bytes,
-                                                     max_allowed,
-                                                     &mut callback,
-                                                     chunk
-                                                 ).await
-                                             }
-                                             Some(i) => {
-                                                 #[cfg(feature = "debugging")]{
-                                                     println!("the last chunk was found on {i}"
-                                                     )
-                                                 }
-                                                 if holder.left_bytes.len() < 2 { return Err(()) }
-                                                 if i == 0 {
-                                                     holder.left_bytes = &holder.left_bytes[2..];
-                                                     #[cfg(feature = "accept_transfer_chunked")]
-                                                     {
-                                                            if let Some(to_advance_bytes) = &mut self.to_advance_bytes {
-                                                             *to_advance_bytes = self.original_left_bytes_length - holder.left_bytes.len();
-                                                            } else {
-                                                                *self.to_advance_bytes = Some(self.original_left_bytes_length - holder.left_bytes.len());
-                                                            }
-                                                     }
-                                                 }
-                                                 #[cfg(feature = "debugging")]{
-                                                     tracing::info!("after chunked payload proceed {:?}",
-                                                       String::from_utf8_lossy(holder.left_bytes)
-                                                     )
-                                                 }
-                                                 Ok(())
-                                             }
-                                         }
-                                     }
-                                     Err(_) => { Err(()) }
-                                 }
-                             }
-
-
-                             match find_new_line(holder.left_bytes,chunk_op.chunk_size) {
-                                 Ok(new_line) => {
-                                     match new_line {
-                                         None => {
-                                             *total_bytes += holder.left_bytes.len();
-                                             if *total_bytes > max_allowed {
-                                                 return Err(());
-                                             }
-                                             try_call_back!(callback,chunk_op,holder.left_bytes);
-                                             holder.left_bytes = &[];
-                                             return  h1_chunk_detecting_on_stream(
-                                                 holder,
-                                                 self.reading_buffer,
-                                                 chunk_index,
-                                                 total_bytes,
-                                                 max_allowed,
-                                                 callback,
-                                                 chunk
-                                             ).await
-                                         }
-                                         Some(n) => {
-                                             *total_bytes += n;
-                                             if *total_bytes > max_allowed {
-                                                 return Err(());
-                                             }
-                                             try_call_back!(callback,chunk_op,&holder.left_bytes[..n]);
-                                             if   holder.left_bytes.len() <= 2 {
-                                                 chunk = None;
-                                                 holder.left_bytes = &[];
-                                                 return  h1_chunk_detecting_on_stream(
-                                                     holder,
-                                                     self.reading_buffer,
-                                                     chunk_index,
-                                                     total_bytes,
-                                                     max_allowed,
-                                                     callback,
-                                                     chunk
-                                                 ).await;
-                                             }
-                                             holder.left_bytes = &holder.left_bytes[n+2..];
-                                             #[cfg(feature = "debugging")]
-                                             {
-                                                 tracing::debug!("left bytes after advanced {:?}",
-                                                  String::from_utf8_lossy(holder.left_bytes
-                                                  )
-                                              )
-                                             }
-                                             chunk = None;
-                                             continue;
-                                         }
-                                     }
-                                 }
-                                 Err(_) => {
-                                     #[cfg(feature = "debugging")]
-                                     {
-                                         tracing::error!("there is no new line when it should be {:?}",
-                                           String::from_utf8_lossy(holder.left_bytes )
-                                         )
-                                     }
-                                     return Err(())}
-                             }
-
-                         }
-                     }
-                 }
-             }
-
-
-
-             MultipartStreamHolder::H2(h2) => {
-                 let mut chunk_count = *chunk_index;
-                 let body_reader = h2.batch.body_mut();
-
-                 // 1. Process anything currently sitting in our local reading buffer
-                 let local_chunk = self.reading_buffer.chunk();
-                 if !local_chunk.is_empty() {
-                     let current_chunk = Chunk {
-                         index: chunk_count,
-                         chunk_size: local_chunk.len(),
-                     };
-                     try_call_back!(callback, &current_chunk, local_chunk);
-                     chunk_count += 1;
-                     self.reading_buffer.clear();
-                 }
-
-                 // 2. Drive the active incoming stream
-                 // Check if the stream has reached EOF natively
-                 if body_reader.is_end_stream() {
-                     *chunk_index = chunk_count;
-                     return Ok(());
-                 }
-
-                 // Await the next frame fragment.
-                 // If this is a half-send, this will unblock the moment frame 1 hits,
-                 // execute the callback, and exit cleanly so your router handles it immediately.
-                 if let Some(frame_result) = body_reader.data().await {
-                     match frame_result {
-                         Ok(raw_bytes) => {
-                             let frame_data = raw_bytes.as_ref();
-                             if !frame_data.is_empty() {
-                                 self.total_bytes_received += frame_data.len();
-                                 if self.total_bytes_received > max_allowed {
-                                     return Err(());
-                                 }
-                                 let current_chunk = Chunk {
-                                     index: chunk_count,
-                                     chunk_size: frame_data.len(),
-                                 };
-
-                                 try_call_back!(callback, &current_chunk, frame_data);
-                                 chunk_count += 1;
-                             }
-                         }
-                         Err(_) => {
-                             return Err(());
-                         }
-                     }
-                 }
-
-                 *chunk_index = chunk_count;
-                 return Ok(());
-             }
-         }
-     }
-
-
-
- }
-
-
-#[cfg(feature = "accept_transfer_chunked")]
-
-async fn h1_chunk_detecting_on_stream(
-    holder:& mut H1StreamHolder<'_>,
-    reader:&mut BodyReadingBuffer,
-    chunk_index:&mut usize,
-    total_bytes:&mut usize,
-    max_allowed:usize,
-    mut callback:impl FnMut(&Chunk,&[u8])->FieldCallBackResult,
-    mut chunk: Option<Chunk>,
-)->Result<(),()>{
-
-    #[cfg(feature = "debugging")]
-    {
-        tracing::debug!("[h1_chunk_detecting_on_stream] function called");
+    pub (crate) fn new(
+        stream_holder:MultipartStreamHolder<'a>,
+        reading_buffer:&'a mut BodyReadingBuffer,
+        to_advance_bytes:&'a mut Option<usize>
+    )->BodyChunkedReader<'a>{
+        BodyChunkedReader {
+            reading_buffer,
+            chunk_indexes_count:0,
+            original_left_bytes_length:match &stream_holder {
+                MultipartStreamHolder::H1(holder) => { holder.left_bytes.len() }
+                MultipartStreamHolder::H2(_) => {0}
+            },
+            to_advance_bytes,
+            stream_holder,
+            total_bytes_received: 0,
+        }
     }
 
+    /// for polling chunks in order and efficient
+    pub async fn on_chunk_detected(&mut self,
+                                   mut callback:impl for <'f> FnMut(&'f Chunk,&'f [u8])->FieldCallBackResult<'f>
+    )->Result<(),()>{
+        let max_allowed = crate::server::get_server_config().max_request_size;
+        let chunk_index = &mut self.chunk_indexes_count;
+        match &mut self.stream_holder {
+            MultipartStreamHolder::H1(holder) => {
+                let mut decoder = ChunkDecoder::new(self.total_bytes_received, max_allowed);
+                let mut chunk = Chunk { index: *chunk_index, chunk_size: 0 };
 
-    loop {
-        match &mut chunk {
-
-            None => {
-                #[cfg(feature = "debugging")]
-                {
-                    tracing::debug!("now chunk size is None so we need to find next chunk size");
-                }
-                if reader.is_empty()  {
-                    #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: trying to read more data from stream ");
-                    if reader.read_buf(holder.stream).await.is_err() {return Err(())}
-                    #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: after reading data from stream {:?}",String::from_utf8_lossy(reader.chunk()));
-                }
-                let data = reader.chunk();
-
-                #[cfg(feature = "debugging")]
-                {
-                    tracing::info!("while chunk is None data is {:?}",String::from_utf8_lossy(data));
-                }
-
-                if data.is_empty() {
-                    #[cfg(feature = "debugging")]{
-                        tracing::error!("body chunk ended with error");
-                    }
-                    return Err(())
-                }
-
-                #[cfg(feature = "debugging")]{
-                    tracing::debug!("try to find new line");
-                }
-                match find_new_line(data,16) {
-                    Ok(index_option)=>{
-                        #[cfg(feature = "debugging")]{
-                            tracing::debug!("new line  {:?}",index_option);
+                while !decoder.is_done() {
+                    // bytes received with the headers come first, then the stream
+                    let from_left = !holder.left_bytes.is_empty();
+                    if !from_left && self.reading_buffer.is_empty() {
+                        self.reading_buffer.default_reserve();
+                        match self.reading_buffer.read_buf(holder.stream).await {
+                            // closed or failed before the message was complete
+                            Ok(0) | Err(_) => return Err(()),
+                            Ok(_) => {}
                         }
-                        match  index_option {
-                            None => {
-                                #[cfg(feature = "debugging")]
-                                {
-                                    tracing::debug!("trying to read more data"
-                                    );
-                                }
-                                if reader.read_buf(holder.stream).await.is_err() {return Err(())}
-                                #[cfg(feature = "debugging")]
-                                {
-                                    tracing::debug!("[Chunk:reading within chunk index] None {:?}",
-                                      String::from_utf8_lossy(reader.chunk())
-                                    );
-                                }
-                                continue
-                            }
-                            Some(index) => {
-                                let  c = &data[..index];
-                                if index + 2 >= data.len() {
-                                    #[cfg(feature = "debugging")]
-                                    {
-                                        tracing::debug!(
-                                            "after found new line the data is not complete {:?}",
-                                            String::from_utf8_lossy(c)
-                                        );
-                                    }
+                    }
+                    let input: &[u8] = if from_left {
+                        holder.left_bytes
+                    } else {
+                        self.reading_buffer.chunk()
+                    };
 
-                                    if !c.is_empty() {
-                                        if reader.read_buf(holder.stream).await.is_err() {
-                                            return  Err(())
-                                        }
-                                    }
-                                    continue
+                    let (used, event) = decoder.step(input)?;
+                    match event {
+                        Event::Size(chunk_size) => {
+                            chunk = Chunk { index: *chunk_index, chunk_size };
+                            *chunk_index += 1;
+                        }
+                        Event::Data(len) => {
+                            try_call_back!(callback, &chunk, &input[used - len..used]);
+                        }
+                        Event::None => {}
+                    }
+
+                    // consume only what the decoder used, the rest is the next request
+                    if from_left {
+                        holder.left_bytes = &holder.left_bytes[used..];
+                        *self.to_advance_bytes =
+                            Some(self.original_left_bytes_length - holder.left_bytes.len());
+                    } else {
+                        self.reading_buffer.advance(used);
+                    }
+                }
+                self.total_bytes_received = decoder.total;
+                Ok(())
+            }
+
+
+            MultipartStreamHolder::H2(h2) => {
+                let mut chunk_count = *chunk_index;
+                let body_reader = h2.batch.body_mut();
+
+                // 1. Process anything currently sitting in our local reading buffer
+                let local_chunk = self.reading_buffer.chunk();
+                if !local_chunk.is_empty() {
+                    let current_chunk = Chunk {
+                        index: chunk_count,
+                        chunk_size: local_chunk.len(),
+                    };
+                    try_call_back!(callback, &current_chunk, local_chunk);
+                    chunk_count += 1;
+                    self.reading_buffer.clear();
+                }
+
+                // 2. Drive the active incoming stream
+                // Check if the stream has reached EOF natively
+                if body_reader.is_end_stream() {
+                    *chunk_index = chunk_count;
+                    return Ok(());
+                }
+
+                // Await the next frame fragment.
+                // If this is a half-send, this will unblock the moment frame 1 hits,
+                // execute the callback, and exit cleanly so your router handles it immediately.
+                if let Some(frame_result) = body_reader.data().await {
+                    match frame_result {
+                        Ok(raw_bytes) => {
+                            let frame_data = raw_bytes.as_ref();
+                            if !frame_data.is_empty() {
+                                self.total_bytes_received += frame_data.len();
+                                if self.total_bytes_received > max_allowed {
+                                    return Err(());
                                 }
-                                #[cfg(feature = "debugging")]{
-                                    tracing::debug!("chunk size as hex {:?}",String::from_utf8_lossy(c));
-                                }
-                                let chunk_size = match hex_bytes_to_usize(c) {
-                                    None => { return Err(())}
-                                    Some(r) => {r}
+                                let current_chunk = Chunk {
+                                    index: chunk_count,
+                                    chunk_size: frame_data.len(),
                                 };
-                                #[cfg(feature = "debugging")]{
-                                    tracing::debug!("chunk size is {}",chunk_size);
-                                }
-                                chunk  = Some(Chunk { index:*chunk_index,chunk_size});
-                                *chunk_index+=1;
-                                reader.advance(index+2);
-                                if chunk_size == 0 {
-                                    if reader.len() < 2{return  Err(()) }
-                                    reader.advance(2);
-                                    return Ok(())
-                                }
-                                else if chunk_size > reader.len() {
-                                    if reader.read_buf(holder.stream).await.is_err() {
-                                        return Err(())
-                                    }
-                                }
-                                #[cfg(feature = "debugging")]
-                                {
-                                    tracing::debug!("bytes after advanced {}",String::from_utf8_lossy(reader.chunk()))
-                                }
+
+                                try_call_back!(callback, &current_chunk, frame_data);
+                                chunk_count += 1;
                             }
+                        }
+                        Err(_) => {
+                            return Err(());
                         }
                     }
-                    Err(_)=>{ return Err(())}
-                }
-            }
-            Some(chunk_oop) => {
-                #[cfg(feature = "debugging")]
-                {
-                    tracing::debug!("now chunk size is {}",chunk_oop.chunk_size);
                 }
 
-                if reader.is_empty()   {
-                    #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: trying to read more data from stream ");
-                    if reader.read_buf(holder.stream).await.is_err() {return Err(())}
-                    #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: after reading data from stream {:?}",String::from_utf8_lossy(reader.chunk()));
-                }
-                let data = reader.chunk();
-                if data.is_empty() {return Err(())}
-                #[cfg(feature = "debugging")]
-                {
-                    tracing::debug!("looking for new line in {:?}",String::from_utf8_lossy(data));
-                }
-                match find_new_line(data,chunk_oop.chunk_size  + 2 ) {
-                    Ok(op) => {
-                        match op {
-                            None => {
-                                *total_bytes += data.len();
-                                if *total_bytes > max_allowed {
-                                    return Err(());
-                                }
-                                match callback(chunk_oop,data) {
-                                    Ok(f)=>{
-                                        if let Some(f) = f {
-                                            if f.await.is_err() {
-                                                #[cfg(feature = "debugging")]
-                                                {
-                                                    tracing::error!("error while processing chunk future ");
-                                                }
-                                                return Err(())}
-                                        }
-                                        reader.clear();
-
-                                    }
-                                    Err(_)=> { return Err(())}
-                                }
-                            }
-                            Some(i) => {
-                                *total_bytes += i;
-                                if *total_bytes > max_allowed {
-                                    return Err(());
-                                }
-                                match callback(chunk_oop,&data[..i]) {
-                                    Ok(future) => {
-                                        if let Some(future
-                                        ) = future {
-                                            if future.await.is_err()  { return Err(())}
-                                        }
-                                        if data.len() < i + 2 { return Err(()) }
-                                        else {reader.advance(i+2);}
-                                        chunk = None;
-                                    }
-                                    Err(_) => { return Err(())}
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        #[cfg(feature = "debugging")]
-                        {
-                            tracing::error!("failed to found new line while chunk_size = {} while data is {:?}",
-                                chunk_oop.chunk_size,
-                                 String::from_utf8_lossy(data)
-                            );
-                        }
-
-                        return Err(())}
-                }
+                *chunk_index = chunk_count;
+                return Ok(());
             }
         }
     }
+}
+
+
+#[cfg(feature = "accept_transfer_chunked")]
+const MAX_SIZE_LINE: usize = 4096;
+#[cfg(feature = "accept_transfer_chunked")]
+const MAX_TRAILERS: usize = 8192;
+
+#[cfg(feature = "accept_transfer_chunked")]
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Size,
+    SizeSpace,
+    Extension,
+    SizeLf,
+    Data,
+    DataCr,
+    DataLf,
+    TrailerStart,
+    Trailer,
+    TrailerLf,
+    EndLf,
+    Done,
 }
 
 #[cfg(feature = "accept_transfer_chunked")]
-
-#[inline]
-fn find_new_line(data:&[u8],cap:usize)->Result<Option<usize>,()>{
-    let mut co = 0_u8 ;
-    for (index,byte) in data.iter().enumerate() {
-        match byte {
-            b'\r'=>{ co+=1;}
-            b'\n'=>{ if co == 1  { return Ok(Some(index - 1))}}
-            _ => {
-                if index >= cap { return Err(())}
-                co = 0;
-            }
-        }
-    }
-    Ok(None)
+#[derive(Debug, PartialEq)]
+enum Event {
+    /// a size line ended, a size of 0 is the last chunk
+    Size(usize),
+    /// this many bytes of payload, ending at the consumed position
+    Data(usize),
+    /// input used up, or the message is complete
+    None,
 }
 
+#[cfg(feature = "accept_transfer_chunked")]
+/// Incremental HTTP/1.1 chunked decoder. It can stop and resume at any byte,
+/// so framing never has to be buffered.
+struct ChunkDecoder {
+    state: State,
+    /// declared size while reading the size line, then payload bytes still expected
+    remaining: usize,
+    digits: usize,
+    /// length of the current size line, or of the whole trailer section
+    line_len: usize,
+    total: usize,
+    max_total: usize,
+}
+
+#[cfg(feature = "accept_transfer_chunked")]
+impl ChunkDecoder {
+    fn new(total: usize, max_total: usize) -> Self {
+        Self { state: State::Size, remaining: 0, digits: 0, line_len: 0, total, max_total }
+    }
+
+    /// Consumes input up to the next event and returns how much was consumed.
+    /// Bytes after the end of the message are never consumed.
+    fn step(&mut self, input: &[u8]) -> Result<(usize, Event), ()> {
+        let mut used = 0;
+        while used < input.len() && self.state != State::Done {
+            if self.state == State::Data {
+                let n = self.remaining.min(input.len() - used);
+                self.remaining -= n;
+                if self.remaining == 0 {
+                    self.state = State::DataCr;
+                }
+                return Ok((used + n, Event::Data(n)));
+            }
+
+            let byte = input[used];
+            used += 1;
+
+            match self.state {
+                State::Size | State::SizeSpace | State::Extension | State::SizeLf => {
+                    self.line_len += 1;
+                    if self.line_len > MAX_SIZE_LINE {
+                        return Err(());
+                    }
+                }
+                State::TrailerStart | State::Trailer | State::TrailerLf | State::EndLf => {
+                    self.line_len += 1;
+                    if self.line_len > MAX_TRAILERS {
+                        return Err(());
+                    }
+                }
+                _ => {}
+            }
+
+            self.state = match (self.state, byte) {
+                (State::Size, _) if byte.is_ascii_hexdigit() => {
+                    let digit = (byte as char).to_digit(16).ok_or(())? as usize;
+                    self.remaining = self
+                        .remaining
+                        .checked_mul(16)
+                        .and_then(|v| v.checked_add(digit))
+                        .ok_or(())?;
+                    self.digits += 1;
+                    State::Size
+                }
+                (State::Size | State::SizeSpace, b' ' | b'\t') if self.digits > 0 => State::SizeSpace,
+                (State::Size | State::SizeSpace, b';') if self.digits > 0 => State::Extension,
+                (State::Size | State::SizeSpace, b'\r') if self.digits > 0 => State::SizeLf,
+                (State::Extension, b'\r') => State::SizeLf,
+                (State::Extension, b'\n') => return Err(()),
+                (State::Extension, _) => State::Extension,
+                (State::SizeLf, b'\n') => {
+                    if self.remaining == 0 {
+                        self.line_len = 0;
+                        State::TrailerStart
+                    } else {
+                        // reject an oversized chunk before reading it
+                        self.total = self.total.checked_add(self.remaining).ok_or(())?;
+                        if self.total > self.max_total {
+                            return Err(());
+                        }
+                        State::Data
+                    }
+                }
+                (State::DataCr, b'\r') => State::DataLf,
+                (State::DataLf, b'\n') => {
+                    self.line_len = 0;
+                    State::Size
+                }
+                (State::TrailerStart, b'\r') => State::EndLf,
+                (State::Trailer, b'\r') => State::TrailerLf,
+                (State::TrailerStart | State::Trailer, b'\n') => return Err(()),
+                (State::TrailerStart | State::Trailer, _) => State::Trailer,
+                (State::TrailerLf, b'\n') => State::TrailerStart,
+                (State::EndLf, b'\n') => State::Done,
+                _ => return Err(()),
+            };
+
+            // only a size line ending leads here with digits pending
+            if byte == b'\n' && self.digits > 0 && matches!(self.state, State::Data | State::TrailerStart) {
+                self.digits = 0;
+                return Ok((used, Event::Size(self.remaining)));
+            }
+        }
+        Ok((used, Event::None))
+    }
+
+    fn is_done(&self) -> bool {
+        self.state == State::Done
+    }
+}

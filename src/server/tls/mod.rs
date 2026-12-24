@@ -24,7 +24,9 @@ pub fn generate_tls_configurations(config:&TLSCertificate)->Result<rustls::serve
                .with_single_cert(certs, key);
 
              if let Ok(mut config) = config {
+                 #[cfg(not(feature = "use_only_http1"))]
                  config.alpn_protocols.push(b"h2".to_vec());
+                 config.alpn_protocols.push(b"http/1.1".to_vec());
                  return Ok(config);
              }
        }

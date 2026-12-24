@@ -1824,24 +1824,30 @@ macro_rules! response {
     };
 
     ($context:ident file -> $res:expr) => {
-        let mut sender = $context.sender();
-            let sending_result= sender.send_file(water_http::http::FileRSender::new($res)).await;
+            let sending_result= $context.send_file(water_http::http::FileRSender::new($res)).await;
+           if !sending_result.is_success() {
+            _= $context.send_status_code_as_final_response(water_http::http::status_code::HttpStatusCode::NOT_FOUND).await;
+        }
+    };
+    ($context:ident file -> $res:expr  => |$n:ident| $bl:block ) => {
+           let mut $n= water_http::http::FileRSender::new($res);
+           $bl
+            let sending_result= $context.send_file($n).await;
            if !sending_result.is_success() {
             _= $context.send_status_code_as_final_response(water_http::http::status_code::HttpStatusCode::NOT_FOUND).await;
         }
     };
 
      ($context:ident download -> $res:expr) => {
-        let mut sender = $context.sender();
         let mut __f = water_http::http::FileRSender::new($res);
         __f.set_content_disposition("attachment");
-            let sending_result= sender.send_file(__f).await;
+            let sending_result= $context.send_file(__f).await;
            if !sending_result.is_success() {
             _= $context.send_status_code_as_final_response(water_http::http::status_code::HttpStatusCode::NOT_FOUND).await;
         }
     };
   ($context:ident download -> $res:expr , $($function_tokens:tt)*) => {
-        let mut __sender = $context.sender();
+        let mut __sender = $context;
         let mut __f = water_http::http::FileRSender::new($res);
         __f.set_content_disposition("attachment");
         __f.set_edit_each_chunk( $($function_tokens)*);
@@ -2085,9 +2091,13 @@ macro_rules! hidden_functions_builder {
         $crate::hidden_functions_builder! (
             @parsed[
                 $($d)*
+               #[allow(unexpected_cfgs)]
                 $pub $async $fn $fn_name<
                     'context,
+                    #[cfg(feature = "use_tokio_send")]
                     MainHolderType: Send + 'static,
+                    #[cfg(not(feature = "use_tokio_send"))]
+                    MainHolderType,
                     #[cfg(feature = "use_tokio_send")]
                     Shared:Clone + Send + 'static,
                     #[cfg(not(feature = "use_tokio_send"))]
@@ -2320,9 +2330,13 @@ macro_rules! hidden_functions_builder {
         $crate::hidden_functions_builder! (
             @parsed[
                 $($d)*
+                #[allow(unexpected_cfgs)]
                 $pub $async $fn $fn_name<
                     'context,
+                    #[cfg(feature = "use_tokio_send")]
                     MainHolderType: Send + 'static,
+                    #[cfg(not(feature = "use_tokio_send"))]
+                    MainHolderType,
                     const header_length: usize,
                     const query_length: usize
                 >(

@@ -13,8 +13,8 @@ pub  use sr_context::*;
 #[doc(hidden)]
 pub mod errors;
 mod capsule;
-#[cfg(feature = "auto_encode_response")]
-mod encoding;
+// #[cfg(feature = "auto_encode_response")]
+pub mod encoding;
 pub (crate) mod io;
 #[cfg(not(feature = "use_io_uring"))]
 pub mod mini;
@@ -373,7 +373,6 @@ async fn run_server_with_address<
             not(target_os = "cygwin"),
         ))]
         socket.set_reuseport(true).ok();
-
         socket.bind(socket_addr).expect("Bind failed");
         socket.listen(server_config.backlog).expect("Listen failed")
     };

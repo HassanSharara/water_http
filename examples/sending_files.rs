@@ -53,5 +53,11 @@ WaterController! {
             // client side
             response!(context download -> "./public/text/test1.txt");
         }
+
+        GET => v5 => encode(context) async {
+             response!(context file -> "./public/text/test1.txt" => |fr| {
+            fr.when_files_size_should_be_encoded(2);
+          });
+         }
     }
 }

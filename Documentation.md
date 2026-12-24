@@ -67,12 +67,12 @@ tokio = { version = "1.53.1", features = ["full"] }
 
 **Single feature:**
 ```toml
-water_http = { version = "4.0.9", features = ["debugging"] }
+water_http = { version = "4.0.10", features = ["debugging"] }
 ```
 
 **Multiple features:**
 ```toml
-water_http = { version = "4.0.9", features = ["support_tls", "auto_encode_response", "apply_serving_request_timeout"] }
+water_http = { version = "4.0.10", features = ["support_tls", "auto_encode_response", "apply_serving_request_timeout"] }
 ```
 
 **At the command line (for development/testing):**
@@ -101,6 +101,23 @@ cargo check --features apply_serving_request_timeout
 | `count_connection_parsing_speed` | Prints per-request parse timing to stdout. Useful for local benchmarking and profiling. | `tracing`, `tracing-subscriber` |
 | `write_logs` | Enables persistent log file writing via `water_http_utils`. | `water_http_utils/write_logs` |
 | `enable_dynamic_body_cache` | Caches parsed body buffers for repeated access within the same request lifetime. | None |
+| `never_close_connections` | Prevents the server from closing a connection based on the request's `Connection` header. | None |
+| `close_if_not_keep_alive` | Closes the connection after a response unless the request includes `Connection: Keep-Alive`. Takes precedence over the default close-on-`Connection: close` policy; `never_close_connections` disables header-based closing. | None |
+
+### Version 4.0.10 Request Handling Updates
+
+`HttpContext::get_body_full_bytes()` returns the full request body as bytes. It handles chunked transfer-encoded bodies when `accept_transfer_chunked` is enabled. `HttpContext::auto_solve_conflicts()` checks request framing conflicts and sends an error response when it finds one; middleware should stop processing when this method returns `Err`:
+
+```rust
+middleware -> (context {
+    if context.auto_solve_conflicts().await.is_err() {
+        return water_http::server::MiddlewareResult::Stop;
+    }
+    water_http::server::MiddlewareResult::Pass
+})
+```
+
+Multipart streaming callbacks now receive an `is_final_segment: bool` argument in addition to the field and data slice. Async callback results can borrow those slices for the callback's lifetime; `Send` is required only when `use_tokio_send` is enabled.
 
 ---
 
@@ -442,7 +459,7 @@ The `HttpContext` struct is the payload wrapper passed to handlers, containing d
 | `get_from_headers(&self, key: &str) -> Option<Cow<'_, str>>` | Retrieve a specific header value. |
 | `get_from_path_params(&self, key: &str) -> Option<&String>` | Retrieve a path variable bound inside `{}` brackets. |
 | `get_from_path_query(&self, key: &str) -> Option<Cow<'_, str>>` | Retrieve a query string value (e.g. `?id=12`). |
-| `get_body_full_bytes(&mut self) -> Result<Option<&Vec<u8>>, WaterErrors>` | Read and return the entire incoming body buffer in heap memory. |
+| `get_body_full_bytes(&mut self) -> Result<Option<&Vec<u8>>, WaterErrors>` | Read and return the entire incoming body in heap memory; chunked bodies require `accept_transfer_chunked`. |
 | `get_body_as_json<V: Deserialize>(&mut self) -> Result<V, serde_json::Error>` | Parse the request body automatically as a JSON structure. |
 | `get_body_as_multipart(&mut self) -> Result<FormDataAll, WaterErrors>` | Parse and extract multipart form data fields and files. |
 | `get_body_map(&mut self) -> Result<DynamicBodyMap, WaterErrors>` | Extract request body as a dynamic map regardless of whether it's multipart or URL-encoded. |
@@ -825,6 +842,34 @@ Linux distributions supporting `io_uring` can compile the crate with the `use_io
 > 1. **No SSL/TLS:** Because SSL/TLS requires payload decoding in user-space buffers (via OpenSSL/Rustls), system call reduction using kernel-space queues loses its performance boost. The runtime blocks TLS when running `io_uring`.
 > 2. **Plaintext HTTP/1.x only:** HTTP/2 streaming multiplexes frames over a single TCP stream. Parsing asynchronous frame completions requires epoll synchronization, meaning HTTP/2 multiplexing is not supported on the standard `io_uring` loop.
 
+#### Build and run the io_uring demo
+
+The dedicated `io_uring` binary shares application state, so enable both `use_io_uring` and `thread_shared_struct`:
+
+```shell
+cargo run --bin io_uring --features use_io_uring,thread_shared_struct
+```
+
+The demo listens on port `8084` and provides `GET /`, `GET /hello`, and `POST /echo`. The echo route reads the complete body and responds with `bytes=<body length>`. Build with `accept_transfer_chunked` to exercise chunked uploads:
+
+```shell
+cargo run --bin io_uring --features use_io_uring,thread_shared_struct,accept_transfer_chunked
+```
+
+To build and run the automated request suite in a disposable Linux Docker container, use the repository script:
+
+```shell
+./test_io_uring.sh
+```
+
+It requires Docker and a Linux environment that allows `io_uring`; the script uses a privileged, automatically removed container. The Python driver uses only the standard library and tests basic GETs, connection reuse, empty/JSON/form/binary bodies, chunked requests, a configurable heavy body, concurrent requests, and rejection of an oversized `Content-Length`. Run it against an already-running compatible server with:
+
+```shell
+python3 script_tests/io_uring/run.py --host 127.0.0.1 --port 8084
+```
+
+Optional load settings include `--heavy-bytes` (default `4000000`), `--requests` (default `16`), and `--concurrency` (default `4`).
+
 ---
 
 ## 10. RESTful Design Guidelines & Router Rules
@@ -877,7 +922,7 @@ sysctl net.ipv4.ip_unprivileged_port_start
 
 ## 12. Code Examples Index
 
-The crate includes 19 functional examples in the [examples/](file:///Users/hassansharara/work/projects/rust/h_crates/water/water_http/examples) directory demonstrating every configuration and feature combination:
+The crate includes 19 examples in the `examples/` directory, plus a dedicated io_uring binary and request-test driver:
 
 | Example File | Description / Key Focus | Relevant Feature Flags |
 | :--- | :--- | :--- |
@@ -901,6 +946,9 @@ The crate includes 19 functional examples in the [examples/](file:///Users/hassa
 | [sending_files.rs](file:///Users/hassansharara/work/projects/rust/h_crates/water/water_http/examples/sending_files.rs) | Streaming files, download attachments, range settings, and dynamic block crypting callbacks. | None |
 | [uploading_files.rs](file:///Users/hassansharara/work/projects/rust/h_crates/water/water_http/examples/uploading_files.rs) | Handling file upload streams, parsing boundary formats, and saving to disk. | None |
 | [on_accept_connection.rs](file:///Users/hassansharara/work/projects/rust/h_crates/water/water_http/examples/on_accept_connection.rs) | Live demo of the TCP accept hook — alternates PASS and BLOCK decisions on every incoming connection to demonstrate zero-overhead firewalling before HTTP parsing. | `on_accept_connection` |
+| [src/io_uring_run.rs](src/io_uring_run.rs) | Plaintext HTTP/1 io_uring server with basic GET routes and a full-body echo POST route. | `use_io_uring`, `thread_shared_struct` (`accept_transfer_chunked` for chunked request testing) |
+
+The io_uring test tools are [script_tests/io_uring/run.py](script_tests/io_uring/run.py) and [test_io_uring.sh](test_io_uring.sh). The shell script builds and launches the binary in a privileged, auto-removed Docker container, then runs the Python request and load checks.
 
 ---
 
@@ -975,7 +1023,7 @@ Without a timeout, a handler that blocks on a slow database query, an external H
 
 ```toml
 # Cargo.toml
-water_http = { version = "4.0.9", features = ["apply_serving_request_timeout"] }
+water_http = { version = "4.0.10", features = ["apply_serving_request_timeout"] }
 ```
 
 #### Configure the timeout

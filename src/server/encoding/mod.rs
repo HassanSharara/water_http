@@ -1,13 +1,19 @@
-#![cfg(feature = "auto_encode_response")]
+// #![cfg(feature = "auto_encode_response")]
+
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 use std::borrow::Cow;
 use std::future::Future;
+use std::io::{Read};
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 use std::io::Write;
 use std::pin::Pin;
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 use flate2::write::{GzEncoder,DeflateEncoder};
 /// for providing encoding configurations for response data
 #[derive(Debug)]
 pub struct EncodingConfigurations {
-    pub(crate) logic:EncodingLogic,
+    pub  logic:EncodingLogic,
     /// - this framework support encoding with all encoding algorithms
     /// ['zstd,Gzip,Deflate,Brotli'] so the response will be compressed with one of these
     /// algorithms depending on the threshold of the data you need to send
@@ -19,9 +25,10 @@ pub struct EncodingConfigurations {
     pub threshold_for_encoding_response:usize,
 
 }
-
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 impl EncodingConfigurations {
 
+    #[cfg(not(feature = "encode_files"))]
     #[inline]
     pub (crate) fn is_not_none(&self)->bool {self.logic.is_not_none()}
 
@@ -206,7 +213,7 @@ impl EncodingConfigurations {
                     if let Some(data) = data {
                         return Some(
                             EncodedData::new(
-                                EncodingLogic::Default,
+                                EncodingLogic::Deflate,
                                 data
                             )
                         )
@@ -302,16 +309,23 @@ pub enum EncodingLogic{
     /// to never encode response
     None,
     /// when custom creating encoding logic
-    Custom(fn (&str,&[u8])->Pin<Box<dyn Future<Output=Result<EncodedData,()>> + Send>>)
+    Custom(fn (&str,&[u8])->CustomEncodingFuture)
 }
 
+#[cfg(feature = "use_tokio_send")]
+pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>> + Send>>;
+#[cfg(not(feature = "use_tokio_send"))]
+pub type CustomEncodingFuture = Pin<Box<dyn Future<Output=Result<EncodedData,()>>>>;
+
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 impl EncodingLogic {
 
+    #[cfg(not(feature = "encode_files"))]
     #[inline]
     pub (crate) fn is_not_none(&self)->bool{
         if let EncodingLogic::None = self {return false}
-        return  true
+          true
     }
 
 
@@ -335,10 +349,11 @@ impl EncodingLogic {
 
 /// for providing encoding generic use cases
 pub struct EncodedData {
-    pub(crate) logic:String,
-    pub(crate) data:Vec<u8>
+    pub logic:String,
+    pub data:Vec<u8>
 }
 
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 impl EncodedData {
 
@@ -349,9 +364,17 @@ impl EncodedData {
         }
     }
 }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 unsafe impl  Send for EncodedData {}
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 unsafe impl Send for EncodingLogic {}
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 unsafe impl Send for EncodingConfigurations {}
+
+
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
 
 fn gzip_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = GzEncoder::new(Vec::new(),flate2::Compression::best());
@@ -359,12 +382,16 @@ fn gzip_encode(data:&[u8])->Option<Vec<u8>>{
     if let Ok(res) = encoder.finish() { return  Some(res)}
     None
 }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn deflate_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = DeflateEncoder::new(Vec::new(),flate2::Compression::best());
     if encoder.write_all(data).is_err() {return  None;}
     if let Ok(res) = encoder.finish() { return  Some(res)}
     None
 }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn zstd_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder =
     match  zstd::stream::Encoder::new(Vec::new(),3) {
@@ -377,11 +404,15 @@ fn zstd_encode(data:&[u8])->Option<Vec<u8>>{
     }
     None
 }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn brotli_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
     if encoder.write_all(data).is_err() {return None}
     Some(encoder.into_inner())
  }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn snappy_encode(data:&[u8])->Option<Vec<u8>> {
     let mut encoder = snap::write::FrameEncoder::new(Vec::new());
     if encoder.write_all(data).is_err() { return None}
@@ -390,6 +421,8 @@ fn snappy_encode(data:&[u8])->Option<Vec<u8>> {
     }
     return None;
 }
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn lz4_encode(data: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = lz4::EncoderBuilder::new().build(Vec::new()).expect("Failed to create LZ4 encoder");
     if let Err(_) = encoder.write_all(data) { return None}
@@ -398,6 +431,8 @@ fn lz4_encode(data: &[u8]) -> Option<Vec<u8>> {
     Some(compressed)
 }
 
+#[cfg(any(feature = "auto_encode_response",feature = "encode_files"))]
+
 fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
     let mut encoder = bzip2::write::BzEncoder::new(Vec::new(),bzip2::Compression::best());
     if encoder.write_all(data).is_err() { return None}
@@ -405,4 +440,125 @@ fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
         return  Some(res);
     }
     None
+}
+
+
+
+// ======================================================================
+// NEW: Decoder
+// ======================================================================
+
+/// default limit for decoded output (protection against decompression bombs)
+const DEFAULT_MAX_DECODED_SIZE: usize = 256 * 1024 * 1024;
+
+/// for decoding data that was encoded with one of the supported algorithms
+///
+/// it takes the bytes and the `Content-Encoding` header value (if any),
+/// checks whether the header contains a known algorithm and decodes the bytes with it
+///
+/// ```ignore
+/// let decoder = Decoder::new(&bytes, Some("gzip"));
+/// if let Some(plain) = decoder.decode() {
+///     // use plain
+/// }
+/// ```
+pub struct ContentDecoder<'a> {
+    data: &'a [u8],
+    content_encoding: EncodingLogic,
+    max_size: usize,
+}
+
+impl<'a> ContentDecoder<'a> {
+
+    /// creating new [Decoder] from the encoded bytes and the `Content-Encoding` header value
+    pub fn new(data: &'a [u8], content_encoding: EncodingLogic) -> Self {
+        ContentDecoder {
+            data,
+            content_encoding,
+            max_size: DEFAULT_MAX_DECODED_SIZE,
+        }
+    }
+
+    /// for setting the maximum size of the decoded output
+    /// (decoding fails when the output would be larger)
+    pub fn set_max_size(mut self, max: usize) -> Self {
+        self.max_size = max;
+        self
+    }
+
+    /// checks the header and returns the known algorithm it contains
+    /// returns [None] when there is no header or no known algorithm in it
+    pub fn detect(header:&str) -> Option<EncodingLogic> {
+
+        if header.contains("br") {
+            Some(EncodingLogic::Brotli)
+        } else if header.contains("zstd") {
+            Some(EncodingLogic::Zstd)
+        } else if header.contains("gzip") {
+            Some(EncodingLogic::Gzip)
+        } else if header.contains("deflate") {
+            Some(EncodingLogic::Deflate)
+        } else if header.contains("lz4") {
+            Some(EncodingLogic::Lz4)
+        } else if header.contains("bzip2") {
+            Some(EncodingLogic::Bzip2)
+        } else if header.contains("snappy") {
+            Some(EncodingLogic::Snappy)
+        } else {
+            None
+        }
+    }
+
+
+
+    /// decodes the bytes with the algorithm found in the header
+    /// returns [None] when no known algorithm was found, the data is corrupt,
+    /// or the output is bigger than the max size
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        match self.content_encoding {
+            EncodingLogic::Zstd => zstd_decode(self.data, self.max_size),
+            EncodingLogic::Brotli => brotli_decode(self.data, self.max_size),
+            EncodingLogic::Gzip => gzip_decode(self.data, self.max_size),
+            EncodingLogic::Deflate => deflate_decode(self.data, self.max_size),
+            EncodingLogic::Lz4 => lz4_decode(self.data, self.max_size),
+            EncodingLogic::Bzip2 => b2zip_decode(self.data, self.max_size),
+            EncodingLogic::Snappy => snappy_decode(self.data, self.max_size),
+            _ => None,
+        }
+    }
+
+
+}
+
+/// reads everything from the reader but fails if more than `max` bytes are produced
+fn read_limited<R: Read>(reader: R, max: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = reader.take(max as u64 + 1);
+    if limited.read_to_end(&mut out).is_err() { return None }
+    if out.len() > max { return None }
+    Some(out)
+}
+
+fn gzip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(flate2::read::GzDecoder::new(data), max)
+}
+/// accepts zlib-wrapped deflate (what HTTP specifies) and raw deflate (what [deflate_encode] makes)
+fn deflate_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(flate2::read::ZlibDecoder::new(data), max)
+        .or_else(|| read_limited(flate2::read::DeflateDecoder::new(data), max))
+}
+fn zstd_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(zstd::stream::read::Decoder::new(data).ok()?, max)
+}
+fn brotli_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(brotli::Decompressor::new(data, 4096), max)
+}
+fn snappy_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(snap::read::FrameDecoder::new(data), max)
+}
+fn lz4_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(lz4::Decoder::new(data).ok()?, max)
+}
+fn b2zip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    read_limited(bzip2::read::BzDecoder::new(data), max)
 }

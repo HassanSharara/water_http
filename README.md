@@ -228,10 +228,10 @@ All features in `water_http` are opt-in. Enable them in `Cargo.toml`:
 
 ```toml
 # Single feature
-water_http = { version = "4.0.9", features = ["debugging"] }
+water_http = { version = "4.0.10", features = ["debugging"] }
 
 # Multiple features
-water_http = { version = "4.0.9", features = [
+water_http = { version = "4.0.10", features = [
     "support_tls",
     "auto_encode_response",
     "accept_transfer_chunked",
@@ -260,9 +260,29 @@ cargo check --features "accept_transfer_chunked,debugging"
 | `thread_shared_struct` | Arc-shared state across connection threads |
 | `mini` | Bare-metal zero-routing server loop (`serve::<H, Q, _, _, _>(...)`) |
 | `use_io_uring` | Linux `io_uring` backend for zero-syscall I/O (Linux-only) |
+| `never_close_connections` | Ignore request `Connection` headers when deciding whether to close the connection |
+| `close_if_not_keep_alive` | Close after each response unless the request asks for `Connection: Keep-Alive` |
 | `cpu_affinity` | Pin worker threads to CPU cores (`config.enable_core_affinity()`) |
 | `count_connection_parsing_speed` | Per-request timing output to stdout |
 | `use_only_http1` | Disable HTTP/2 to reduce binary size |
+
+Version 4.0.10 adds `HttpContext::get_body_full_bytes()` for collecting a complete body (including chunked bodies with `accept_transfer_chunked`) and `HttpContext::auto_solve_conflicts()` for rejecting conflicting request framing from middleware. Multipart streaming callbacks also receive an `is_final_segment` flag.
+
+### io_uring Demo and Tests
+
+The repository includes an io_uring-only binary with `GET /`, `GET /hello`, and `POST /echo`. The echo route reads the full request body and returns its byte length. It requires Linux and both `use_io_uring` and `thread_shared_struct`:
+
+```shell
+cargo run --bin io_uring --features use_io_uring,thread_shared_struct
+```
+
+Run the automated Docker test suite with:
+
+```shell
+./test_io_uring.sh
+```
+
+The script builds and runs the server in a privileged container, automatically removes the container afterward, and tests normal, chunked, large, concurrent, keep-alive, and oversized-body requests. To run the Python driver against a server yourself, use `python3 script_tests/io_uring/run.py`; options such as `--heavy-bytes`, `--requests`, and `--concurrency` control test load.
 
 - to set the framework to auto handle content encoding when sending back response 
 ```rust
@@ -358,7 +378,7 @@ When enabled, every request handler is wrapped with `tokio::time::timeout`. If t
 ### Enable the feature in `Cargo.toml`
 
 ```toml
-water_http = { version = "4.0.9", features = ["apply_serving_request_timeout"] }
+water_http = { version = "4.0.10", features = ["apply_serving_request_timeout"] }
 ```
 
 ### Configure the timeout

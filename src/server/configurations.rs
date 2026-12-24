@@ -4,11 +4,11 @@ use tracing::error;
 #[cfg(feature = "auto_encode_response")]
 use crate::server::encoding::{EncodingConfigurations};
 
-pub (crate) const EACH_REQUEST_BODY_READING_BUFFER:usize = 4096*8;
+pub (crate) const EACH_REQUEST_BODY_READING_BUFFER:usize = 1024 * 4;
 // pub (crate) const EACH_REQUEST_BODY_WRITING_BUFFER:usize = 1024*4;
-pub (crate) const READING_BUF_LEN:usize = 4096*8;
-pub (crate) const WRITING_BUF_LEN:usize = 4096*8;
-pub (crate) const WRITING_FILES_BUF_LEN:usize = 1024*20;
+pub (crate) const READING_BUF_LEN:usize = 1024 * 4;
+pub (crate) const WRITING_BUF_LEN:usize = 1024 * 8;
+pub (crate) const WRITING_FILES_BUF_LEN:usize = 1024*50;
 
 
 
@@ -257,11 +257,11 @@ impl ServerConfigurations {
             #[cfg(feature = "apply_serving_request_timeout")]
             max_request_timeout_in_seconds:20,
             worker_threads_count:worker_threads,
-            max_buffer_size_for_cache:65536,
+            max_buffer_size_for_cache:WRITING_BUF_LEN,
             default_read_buffer_size:READING_BUF_LEN,
             default_write_buffer_size:WRITING_BUF_LEN,
             default_body_buffer_size:EACH_REQUEST_BODY_READING_BUFFER,
-            max_cached_buffers_count:512,
+            max_cached_buffers_count:100,
             #[cfg(feature = "on_accept_connection")]
             on_accept_connection: None,
         }

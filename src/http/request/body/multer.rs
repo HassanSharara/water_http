@@ -6,7 +6,7 @@ use bytes::Buf;
 // use twoway::find_bytes;
 use crate::http::request::MultiPartFormDataField;
 use crate::server::connection::BodyReadingBuffer;
-use crate::server::EACH_REQUEST_BODY_READING_BUFFER;
+use crate::server::{get_server_config, EACH_REQUEST_BODY_READING_BUFFER};
 use crate::util::{found_boundary_in, PatternExistResult};
 
 use super::{H1StreamHolder, H2StreamHolder};
@@ -33,7 +33,10 @@ pub struct MultipartData<'a> {
     content_length: usize,
 }
 
-pub type FieldCallBackResult = Result<Option<Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>>, ()>;
+#[cfg(feature = "use_tokio_send")]
+pub type FieldCallBackResult<'a> = Result<Option<Pin<Box<dyn Future<Output = Result<(), ()>> + Send + 'a>>>, ()>;
+#[cfg(not(feature = "use_tokio_send"))]
+pub type FieldCallBackResult<'a> = Result<Option<Pin<Box<dyn Future<Output = Result<(), ()>> + 'a>>>, ()>;
 
 impl<'a> MultipartData<'a> {
     /// For creating new Multipart parser
@@ -72,7 +75,7 @@ impl<'a> MultipartData<'a> {
 
     pub async fn on_field_detected(
         &mut self,
-        mut callback: impl FnMut(&MultiPartFormDataField, &[u8]) -> FieldCallBackResult,
+        mut callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
     ) -> Result<(), ()> {
         let mut field: Option<MultiPartFormDataField<'_>> = None;
         let boundary: &[u8] = &self.boundary_delimiter;
@@ -153,7 +156,7 @@ impl<'a> MultipartData<'a> {
                                     self.reading_buffer.clear();
                                     self.reading_buffer.extend_from_slice(&h1.left_bytes[index..]);
                                     h1.left_bytes = &[];
-
+                                    self.reading_buffer.default_reserve();
                                     if self.reading_buffer.read_buf(h1.stream).await.is_err() {
                                         return Err(());
                                     }
@@ -199,11 +202,11 @@ impl<'a> MultipartData<'a> {
     async fn handle_callback(
         field: &'_ MultiPartFormDataField<'_>,
         data: &[u8],
-        callback: &mut impl FnMut(&'_ MultiPartFormDataField<'_>, &'_ [u8]) -> FieldCallBackResult,
+        callback: &mut impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
         is_final_segment: bool,
     ) -> Result<(), ()> {
         let payload = if is_final_segment { Self::shave_data(data) } else { data };
-        match callback(field, payload) {
+        match callback(field, payload, is_final_segment) {
             Ok(Some(future)) => {
                 if future.await.is_err() {
                     return Err(());
@@ -219,7 +222,7 @@ impl<'a> MultipartData<'a> {
     async fn read_using_local_buffer(
         &mut self,
         mut field: Option<MultiPartFormDataField<'_>>,
-        mut callback: impl FnMut(&'_ MultiPartFormDataField<'_>, &'_ [u8]) -> FieldCallBackResult,
+        mut callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
         left_bytes_len: usize,
     ) -> Result<(), ()> {
         let boundary: &[u8] = &self.boundary_delimiter;
@@ -232,9 +235,13 @@ impl<'a> MultipartData<'a> {
         };
 
         loop {
-            self.reading_buffer.reserve(EACH_REQUEST_BODY_READING_BUFFER / 2);
+            self.reading_buffer.reserve(
+                ((get_server_config().default_body_buffer_size/2)
+                    .max(1024)).min(EACH_REQUEST_BODY_READING_BUFFER / 2))
+            ;
             let have_enough = self.reading_buffer.bytes_red_by_buffer + left_bytes_len >= self.content_length;
                 if !have_enough {
+                    self.reading_buffer.default_reserve();
                     match self.reading_buffer.read_buf(h1.stream).await {
                         Ok(_) => {
                         }
@@ -348,7 +355,7 @@ impl<'a> MultipartData<'a> {
     async fn read_using_local_buffer_for_h2(
         &mut self,
         mut field: Option<MultiPartFormDataField<'_>>,
-        mut callback: impl FnMut(&'_ MultiPartFormDataField<'_>, &'_ [u8]) -> FieldCallBackResult,
+        mut callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
     ) -> Result<(), ()> {
         let boundary: &[u8] = &self.boundary_delimiter;
         let boundary_length = boundary.len();
@@ -480,7 +487,7 @@ impl<'a> MultipartData<'a> {
     pub async fn take(mut self) -> Result<FormDataAll, ()> {
         let mut data = FormDataAll::new();
         if (&mut self)
-            .on_field_detected(|field, parsed_data| {
+            .on_field_detected(|field, parsed_data, _is_last| {
                 data.push(field, parsed_data);
                 Ok(None)
             })

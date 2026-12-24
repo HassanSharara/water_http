@@ -48,9 +48,12 @@ use crate::server::errors::{ServerError, WaterErrors};
 use crate::server::matcher::Matcher;
 #[cfg(feature = "use_only_http1")]
 use water_http_utils::request::headers::HeaderValue;
-pub use crate::server::sr_context::context_accessories::{ContextAccessories,HeaderInterceptorApplyFor};
+use crate::server::encoding::{ContentDecoder};
+pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
-
+#[cfg(feature = "accept_transfer_chunked")]
+use crate::util::contains_ignore_ascii_case;
+use crate::util::parse_range;
 pub (crate) enum Protocol<'a,const HEADERS_COUNT:usize
     ,const PATH_QUERY_COUNT:usize>{
     #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
@@ -196,7 +199,7 @@ pub struct HttpContext<
     peer:&'a SocketAddr,
     /// saving generic parameters injected with requested path
     pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    body_bytes_holder:Option<Vec<u8>>,
+    pub body_bytes_holder:Option<Vec<u8>>,
     pub thread_shared_struct:Option<SHARED>,
     #[cfg(feature = "lazy_response")]
     pub lazy_response:Option<LazyResponse>,
@@ -219,7 +222,7 @@ pub struct HttpContext<
     peer:&'a SocketAddr,
     /// saving generic parameters injected with requested path
     pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    body_bytes_holder:Option<Vec<u8>>,
+    pub body_bytes_holder:Option<Vec<u8>>,
     #[cfg(feature = "lazy_response")]
     pub lazy_response:Option<LazyResponse>,
     context_accessories: ContextAccessories<HEADERS_COUNT,PATH_QUERY_COUNT>
@@ -280,6 +283,19 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
+    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer
+        } }
+    }
+    #[cfg(feature = "use_io_uring")]
+    #[cfg(feature = "use_only_http1")]
+    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer.unsafe_clone()
+        } }
+    }
     #[inline(always)]
     /// getting the full body bytes from stream
     /// this function will make context allocate heap memory for holding bytes together
@@ -300,7 +316,37 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if self.body_bytes_holder.is_some() {
             return Ok(self.body_bytes_holder.as_ref())
         }
+
+        #[cfg(feature = "accept_transfer_chunked")]
+        {
+            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
+            {
+                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                }
+                let mut getter = self.getter();
+                let mut full_bytes = Vec::with_capacity(128);
+                if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
+                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    let handling_chunk = chunk_reader.on_chunk_detected(
+                        |_chunk,data| {
+                            full_bytes.extend_from_slice(data);
+                            Ok(None)
+                        }
+                    ).await;
+                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    self.body_bytes_holder = Some(full_bytes);
+                    return Ok(self.body_bytes_holder.as_ref())
+                }
+
+
+            }
+        }
+
         let mut getter = self.getter();
+
+
+
         let puller = getter.get_body_by_mechanism(
             ParsingBodyMechanism::JustBytes
         ).await;
@@ -318,7 +364,6 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         return  Ok(self.body_bytes_holder.as_ref())
                     }
                 }
-
             }
             FullBody(body) => {
                 if let IBody::Bytes(body_bytes) = body {
@@ -342,7 +387,214 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
     }
 
-    #[inline(always)]
+
+
+    /// Returns the full request body, decompressed when the client compressed it.
+    ///
+    /// - Reads the `Content-Encoding` header and loads the whole body into memory
+    ///   (see [`Self::get_body_full_bytes`]).
+    /// - If the header names a supported algorithm
+    ///   (`zstd`, `br`, `gzip`, `deflate`, `lz4`, `bzip2`, `snappy`),
+    ///   the body is decoded and returned as [`Cow::Owned`].
+    /// - If there is no `Content-Encoding` header, or it names an algorithm we don't know,
+    ///   the original body is returned as [`Cow::Borrowed`] (no copy).
+    ///
+    /// # Returns
+    /// - `Ok(None)` when the request has no body.
+    /// - `Ok(Some(Cow))` with the decoded body, or the original body when it was not encoded.
+    /// - `Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))` when the header says the body
+    ///   is encoded but decoding fails (corrupt data, wrong algorithm, or the decoded output
+    ///   exceeds the decoder's size limit).
+    /// - Any error from [`Self::get_body_full_bytes`], for example when reading the body fails.
+    ///
+    /// # Notes
+    /// - The stored body is never modified, so it is safe to call this more than once.
+    ///   Each call on an encoded body decodes it again.
+    /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
+    ///   decompression bombs.
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+        // owned logic, so nothing keeps `self` borrowed
+        let logic = self.get_from_headers("Content-Encoding")
+            .and_then(|c| ContentDecoder::detect(c.as_ref()));
+
+        let data = match self.get_body_full_bytes().await? {
+            None => return Ok(None),
+            Some(d) => d,
+        };
+
+        match logic {
+            // not encoded (or unknown algorithm): hand back the original bytes
+            None => Ok(Some(Cow::Borrowed(data.as_slice()))),
+            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+                Some(decoded) => Ok(Some(Cow::Owned(decoded))),
+                None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
+            },
+        }
+    }
+
+
+
+    /// Iterates over all request headers for the active HTTP protocol and invokes
+    /// `fun` with each header's name (as `&str`) and raw value (as `&[u8]`).
+    ///
+    /// Note: Although the function is `async`, it currently performs no `.await`
+    /// points, and `fun` is invoked synchronously for each header.
+    pub  fn headers_for_each(&self, mut fun: impl FnMut(&str, &[u8])) {
+        match &self.protocol {
+            // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
+            Protocol::Http1(h) => {
+                let h = h.request.headers();
+                let lines = h.lines();
+                lines.iter().for_each(|l| {
+                    let key = l.key;
+                    let value = l.value.as_bytes();
+                    fun(key, value)
+                });
+            }
+            // HTTP/2: only compiled when HTTP/2 support is enabled by feature flags.
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(c) => {
+                let h = c.request_batch.0.headers();
+                h.iter().for_each(|(k, v)| {
+                    // Normalize header name to &str and pass raw bytes for the value.
+                    let name = k.as_str();
+                    let value = v.as_bytes();
+                    fun(name, value)
+                });
+            }
+        }
+    }
+
+    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
+    // With the `thread_shared_struct` feature, paste them into that impl block too.
+
+    /// Returns the status to answer with if the request is conflicting.
+    /// Single pass over the headers, no heap allocation.
+    fn detect_conflict(&self) -> Option<HttpStatusCode> {
+        // TODO: set from the request line if your parser exposes the HTTP version.
+        let http10 = false;
+
+        #[allow(unused_mut)]
+        let mut h2 = false;
+        #[allow(unused_mut)]
+        let mut authority: Option<&str> = None;
+        #[allow(unused_mut)]
+        let mut default_port: &[u8] = b":443";
+
+        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+        if let Protocol::Http2(c) = &self.protocol {
+            let uri = c.request_batch.0.uri();
+            h2 = true;
+            authority = uri.authority().map(|a| a.as_str());
+            if uri.scheme_str() == Some("http") {
+                default_port = b":80";
+            }
+        }
+
+        let mut bad: Option<HttpStatusCode> = None;
+        let mut length: Option<u64> = None;
+        let mut hosts = 0u32;
+        let mut has_te = false;
+        let mut chunked = false;
+
+        self.headers_for_each(|name, value| {
+            if bad.is_some() {
+                return;
+            }
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty()
+                || !name.bytes().all(token)
+                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+                return;
+            }
+
+            let value = value.trim_ascii();
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+
+            if is("content-length") {
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    let number = if item.iter().all(u8::is_ascii_digit) {
+                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    };
+                    match number {
+                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
+                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
+                    }
+                }
+            } else if is("transfer-encoding") {
+                has_te = true;
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    if chunked {
+                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
+                        return;
+                    }
+                    if !item.eq_ignore_ascii_case(b"chunked") {
+                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
+                        return;
+                    }
+                    chunked = true;
+                }
+            } else if is("host") {
+                hosts += 1;
+                if hosts > 1 {
+                    bad = Some(HttpStatusCode::BAD_REQUEST);
+                } else if let Some(a) = authority {
+                    let a = a.as_bytes();
+                    let a = a.strip_suffix(default_port).unwrap_or(a);
+                    let host = value.strip_suffix(default_port).unwrap_or(value);
+                    if !host.eq_ignore_ascii_case(a) {
+                        bad = Some(HttpStatusCode::BAD_REQUEST);
+                    }
+                }
+            } else if is("expect") {
+                if !value.eq_ignore_ascii_case(b"100-continue") {
+                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
+                }
+            } else if h2
+                && (is("connection")
+                || is("keep-alive")
+                || is("proxy-connection")
+                || is("upgrade")
+                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+            }
+        });
+
+        if bad.is_some() {
+            return bad;
+        }
+        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
+        let missing_host = !h2 && !http10 && hosts == 0;
+        if bad_framing || missing_host {
+            return Some(HttpStatusCode::BAD_REQUEST);
+        }
+        None
+    }
+
+    /// Detects a conflict and answers it. `Err` means a response was already sent.
+    pub async fn auto_solve_conflicts(&mut self) -> Result<(), ()> {
+        if let Some(status) = self.detect_conflict() {
+            self.send_status_code_as_final_response(status).await;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    // Then call it at the very top of `serve_ef_inner`, before routing:
+    //
+    //     if self.solve_conflicts().await.is_err() {
+    //         return ServingRequestResults::Stop;
+    //     }
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
         let body = self.get_body_full_bytes().await;
@@ -392,20 +644,21 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     /// getting body as multipart but in efficient way with zero allocation
-    pub async fn get_body_as_multipart_ef(&mut self,
-      callback: impl FnMut(& MultiPartFormDataField, & [u8]) -> FieldCallBackResult
-    )->Result<(),()>{
+    /// getting body as multipart but in efficient way with zero allocation
+    pub async fn get_body_as_multipart_ef(
+        &mut self,
+        callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
+    ) -> Result<(), ()> {
         let mut getter = self.getter();
         let body = getter.get_body_by_mechanism(
             ParsingBodyMechanism::FormData
-        ).await ;
+        ).await;
 
         match body {
             Chunked(IBodyChunks::FormData(mut data)) => {
-                return data.on_field_detected(callback).await
-                    .map_err(|_|())
+                return data.on_field_detected(callback).await.map_err(|_| ())
             }
-            _=>{}
+            _ => {}
         }
         Err(())
     }
@@ -424,7 +677,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data|{
+                            |field,data,_is_last|{
                                 fu.push(field,data);
                                 Ok(None)
                             }
@@ -486,7 +739,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form
-                            .on_field_detected(|field, data| {
+                            .on_field_detected(|field, data, _is_last| {
 
                                 fu.push(field, data);
                                 Ok(None)
@@ -672,6 +925,13 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         ).await
     }
 
+
+    #[inline(always)]
+    pub async fn redirect_back(&mut self)->Result<(),()>{
+        let path = self.path().to_string();
+        return self.redirect(&path).await;
+    }
+
     #[inline(always)]
     /// for returning redirect response to the client
     pub async fn redirect(&mut self,url:&str)->Result<(),()>{
@@ -695,29 +955,53 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     //     HttpGetter::new(&mut self.protocol)
     // }
 
+
+
+    /// None: no usable range, send the whole file
+    /// Some(Err): answer 416
+    /// Some(Ok((start, end))): end is exclusive
     #[inline(always)]
     /// for sending files this function auto support for sending videos
     pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
         if !file.path.exists() { return SendingFileResults::FileNotFound}
-        let range = self.get_from_headers("Range");
-        if let Some(range) = range {
-            let mut range = range.split("=").last().unwrap_or("").split("-");
-            let mut start = None;
-            let mut end = None;
-            if let Some(s) = range.next() {
-                if let Ok(s) = s.parse::<usize>() {
-                    start = Some(s);
+        // let range = self.get_from_headers("Range");
+        // if let Some(range) = range {
+        //     let mut range = range.split("=").last().unwrap_or("").split("-");
+        //     let mut start = None;
+        //     let mut end = None;
+        //     if let Some(s) = range.next() {
+        //         if let Ok(s) = s.parse::<usize>() {
+        //             start = Some(s);
+        //         }
+        //     } else {}
+        //     if let Some(e) = range.next() {
+        //         if let Ok(e) = e.parse::<usize>() {
+        //             end = Some(e);
+        //         }
+        //     }
+        //     file.set_bytes_range(start,end);
+        //
+        // }
+        let size = match tokio::fs::metadata(file.path).await {
+            Ok(meta) => meta.len() as usize,
+            Err(_) => return SendingFileResults::FileNotFound,
+        };
+        // keep a range that the handler has already set
+        if file.range.is_none() {
+            let range = self
+                .get_from_headers("Range")
+                .and_then(|h| parse_range(&h, size));
+            match range {
+                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
+                Some(Err(())) => {
+                    _ = self
+                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                        .await;
+                    return SendingFileResults::RangesNotSatisfied;
                 }
-            } else {}
-            if let Some(e) = range.next() {
-                if let Ok(e) = e.parse::<usize>() {
-                    end = Some(e);
-                }
+                None => {}
             }
-            file.set_bytes_range(start,end);
-
         }
-
             let mut  sender = self.sender();
 
             return sender.send_file(file).await;
@@ -941,24 +1225,12 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     )->
         HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>
     {
-        #[cfg(feature = "lazy_response")]
-        {
-            return   HttpContext {
-                holder:None,protocol,peer:socket,
-                path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
-                thread_shared_struct:None,
-                lazy_response:None,
-                context_accessories:ContextAccessories::default()
-
-
-            }
-        }
         HttpContext {
             holder:None,protocol,peer:socket,
             path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
             thread_shared_struct:None,
+            lazy_response:None,
             context_accessories:ContextAccessories::default()
-
         }
     }
     #[cfg(not(feature = "lazy_response"))]
@@ -982,12 +1254,26 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// for making a less ram usage for better performance
     pub fn getter<'f>(&'f mut self)->HttpGetter<'f,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
         match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {HttpGetter::H2(h2.getter())}
             Protocol::Http1(h1) => {HttpGetter::H1(h1.getter())}
         }
     }
 
+
+    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
+    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer
+        } }
+    }
+    #[cfg(feature = "use_io_uring")]
+    #[cfg(feature = "use_only_http1")]
+    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+        match &mut self.protocol { Protocol::Http1(h) => {
+            h.response_buffer.unsafe_clone()
+        } }
+    }
 
 
     /// getting the full body bytes from stream
@@ -1009,7 +1295,37 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         if self.body_bytes_holder.is_some() {
             return Ok(self.body_bytes_holder.as_ref())
         }
+
+        #[cfg(feature = "accept_transfer_chunked")]
+        {
+            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
+            {
+                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                }
+                let mut getter = self.getter();
+                let mut full_bytes = Vec::with_capacity(128);
+                if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
+                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    let handling_chunk = chunk_reader.on_chunk_detected(
+                        |_chunk,data| {
+                            full_bytes.extend_from_slice(data);
+                            Ok(None)
+                        }
+                    ).await;
+                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    self.body_bytes_holder = Some(full_bytes);
+                    return Ok(self.body_bytes_holder.as_ref())
+                }
+
+
+            }
+        }
+
         let mut getter = self.getter();
+
+
+
         let puller = getter.get_body_by_mechanism(
             ParsingBodyMechanism::JustBytes
         ).await;
@@ -1027,11 +1343,15 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         return  Ok(self.body_bytes_holder.as_ref())
                     }
                 }
-
             }
             FullBody(body) => {
                 if let IBody::Bytes(body_bytes) = body {
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("binary body bytes [] {:?}",String::from_utf8_lossy(body_bytes));
+                    }
                     self.body_bytes_holder = Some(body_bytes.to_vec());
+
                     return  Ok(self.body_bytes_holder.as_ref())
                 }
                 return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
@@ -1046,9 +1366,54 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
     }
 
+
+
+    /// Returns the full request body, decompressed when the client compressed it.
+    ///
+    /// - Reads the `Content-Encoding` header and loads the whole body into memory
+    ///   (see [`Self::get_body_full_bytes`]).
+    /// - If the header names a supported algorithm
+    ///   (`zstd`, `br`, `gzip`, `deflate`, `lz4`, `bzip2`, `snappy`),
+    ///   the body is decoded and returned as [`Cow::Owned`].
+    /// - If there is no `Content-Encoding` header, or it names an algorithm we don't know,
+    ///   the original body is returned as [`Cow::Borrowed`] (no copy).
+    ///
+    /// # Returns
+    /// - `Ok(None)` when the request has no body.
+    /// - `Ok(Some(Cow))` with the decoded body, or the original body when it was not encoded.
+    /// - `Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))` when the header says the body
+    ///   is encoded but decoding fails (corrupt data, wrong algorithm, or the decoded output
+    ///   exceeds the decoder's size limit).
+    /// - Any error from [`Self::get_body_full_bytes`], for example when reading the body fails.
+    ///
+    /// # Notes
+    /// - The stored body is never modified, so it is safe to call this more than once.
+    ///   Each call on an encoded body decodes it again.
+    /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
+    ///   decompression bombs.
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+        // owned logic, so nothing keeps `self` borrowed
+        let logic = self.get_from_headers("Content-Encoding")
+            .and_then(|c| ContentDecoder::detect(c.as_ref()));
+
+        let data = match self.get_body_full_bytes().await? {
+            None => return Ok(None),
+            Some(d) => d,
+        };
+
+        match logic {
+            // not encoded (or unknown algorithm): hand back the original bytes
+            None => Ok(Some(Cow::Borrowed(data.as_slice()))),
+            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+                Some(decoded) => Ok(Some(Cow::Owned(decoded))),
+                None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
+            },
+        }
+    }
+
     /// getting body as multipart but in efficient way with zero allocation
     pub async fn get_body_as_multipart_ef(&mut self,
-                                          callback: impl FnMut(& MultiPartFormDataField, & [u8]) -> FieldCallBackResult
+                                          callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
     )->Result<(),()>{
         let mut getter = self.getter();
         let body = getter.get_body_by_mechanism(
@@ -1064,6 +1429,166 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         }
         Err(())
     }
+
+
+    /// Iterates over all request headers for the active HTTP protocol and invokes
+    /// `fun` with each header's name (as `&str`) and raw value (as `&[u8]`).
+    ///
+    /// Note: Although the function is `async`, it currently performs no `.await`
+    /// points, and `fun` is invoked synchronously for each header.
+    pub  fn headers_for_each(&self,mut fun: impl FnMut(&str, &[u8])) {
+        match &self.protocol {
+            // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
+            Protocol::Http1(h) => {
+                let h = h.request.headers();
+                let lines = h.lines();
+                lines.iter().for_each(|l| {
+                    let key = l.key;
+                    let value = l.value.as_bytes();
+                    fun(key, value)
+                });
+            }
+            // HTTP/2: only compiled when HTTP/2 support is enabled by feature flags.
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(c) => {
+                let h = c.request_batch.0.headers();
+                h.iter().for_each(|(k, v)| {
+                    // Normalize header name to &str and pass raw bytes for the value.
+                    let name = k.as_str();
+                    let value = v.as_bytes();
+                    fun(name, value)
+                });
+            }
+        }
+    }
+
+
+    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
+    // With the `thread_shared_struct` feature, paste them into that impl block too.
+
+    /// Returns the status to answer with if the request is conflicting.
+    /// Single pass over the headers, no heap allocation.
+    fn detect_conflict(&self) -> Option<HttpStatusCode> {
+        // TODO: set from the request line if your parser exposes the HTTP version.
+        let http10 = false;
+
+        #[allow(unused_mut)]
+        let mut h2 = false;
+        #[allow(unused_mut)]
+        let mut authority: Option<&str> = None;
+        #[allow(unused_mut)]
+        let mut default_port: &[u8] = b":443";
+
+        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+        if let Protocol::Http2(c) = &self.protocol {
+            let uri = c.request_batch.0.uri();
+            h2 = true;
+            authority = uri.authority().map(|a| a.as_str());
+            if uri.scheme_str() == Some("http") {
+                default_port = b":80";
+            }
+        }
+
+        let mut bad: Option<HttpStatusCode> = None;
+        let mut length: Option<u64> = None;
+        let mut hosts = 0u32;
+        let mut has_te = false;
+        let mut chunked = false;
+
+        self.headers_for_each(|name, value| {
+            if bad.is_some() {
+                return;
+            }
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty()
+                || !name.bytes().all(token)
+                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+                return;
+            }
+
+            let value = value.trim_ascii();
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+
+            if is("content-length") {
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    let number = if item.iter().all(u8::is_ascii_digit) {
+                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    };
+                    match number {
+                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
+                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
+                    }
+                }
+            } else if is("transfer-encoding") {
+                has_te = true;
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    if chunked {
+                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
+                        return;
+                    }
+                    if !item.eq_ignore_ascii_case(b"chunked") {
+                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
+                        return;
+                    }
+                    chunked = true;
+                }
+            } else if is("host") {
+                hosts += 1;
+                if hosts > 1 {
+                    bad = Some(HttpStatusCode::BAD_REQUEST);
+                } else if let Some(a) = authority {
+                    let a = a.as_bytes();
+                    let a = a.strip_suffix(default_port).unwrap_or(a);
+                    let host = value.strip_suffix(default_port).unwrap_or(value);
+                    if !host.eq_ignore_ascii_case(a) {
+                        bad = Some(HttpStatusCode::BAD_REQUEST);
+                    }
+                }
+            } else if is("expect") {
+                if !value.eq_ignore_ascii_case(b"100-continue") {
+                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
+                }
+            } else if h2
+                && (is("connection")
+                || is("keep-alive")
+                || is("proxy-connection")
+                || is("upgrade")
+                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+            }
+        });
+
+        if bad.is_some() {
+            return bad;
+        }
+        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
+        let missing_host = !h2 && !http10 && hosts == 0;
+        if bad_framing || missing_host {
+            return Some(HttpStatusCode::BAD_REQUEST);
+        }
+        None
+    }
+
+    /// Detects a conflict and answers it. `Err` means a response was already sent.
+    pub async fn solve_conflicts(&mut self) -> Result<(), ()> {
+        if let Some(status) = self.detect_conflict() {
+            self.send_status_code_as_final_response(status).await;
+            return Err(());
+        }
+        Ok(())
+    }
+
+
 
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
@@ -1128,7 +1653,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data|{
+                            |field,data,_is_last|{
                                 fu.push(field,data);
                                 Ok(None)
                             }
@@ -1187,7 +1712,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         let mut fu = FormDataAll::new();
 
                         if multipart_form
-                            .on_field_detected(|field, data| {
+                            .on_field_detected(|field, data, _is_last| {
                                 fu.push(field, data);
                                 Ok(None)
                             })
@@ -1237,7 +1762,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// it is very fast and memory safe function ,and it has zero allocation for data
     pub fn get_from_headers_as_bytes(&self,key:&str)->Option<&[u8]>{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 return  h2.get_from_headers(key)
             }
@@ -1279,7 +1804,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// else it's returning [None]
     pub fn content_length(&mut self) ->Option<&usize>{
         match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 h2.content_length()
             }
@@ -1298,7 +1823,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting sender for sending all types of data to client
     pub fn sender(&mut self)->HttpSender<'_,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
         return match &mut self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 HttpSender::H2(Http2Sender::new(h2,&mut self.context_accessories))
             }
@@ -1381,6 +1906,13 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+
+    #[inline(always)]
+    pub async fn redirect_back(&mut self)->Result<(),()>{
+        let path = self.path().to_string();
+        return self.redirect(&path).await;
+    }
+
     /// for returning redirect response to the client
     pub async fn redirect(&mut self,url:&str)->Result<(),()>{
         let mut sender = self.sender();
@@ -1403,32 +1935,54 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// this function auto support for sending videos
     pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
         if !file.path.exists() { return SendingFileResults::FileNotFound}
-        let range = self.get_from_headers("Range");
-        if let Some(range) = range {
-            let mut range = range.split("=").last().unwrap_or("").split("-");
-            let mut start = None;
-            let mut end = None;
-            if let Some(s) = range.next() {
-                if let Ok(s) = s.parse::<usize>() {
-                    start = Some(s);
+        // let range = self.get_from_headers("Range");
+        // if let Some(range) = range {
+        //     let mut range = range.split("=").last().unwrap_or("").split("-");
+        //     let mut start = None;
+        //     let mut end = None;
+        //     if let Some(s) = range.next() {
+        //         if let Ok(s) = s.parse::<usize>() {
+        //             start = Some(s);
+        //         }
+        //     } else {}
+        //     if let Some(e) = range.next() {
+        //         if let Ok(e) = e.parse::<usize>() {
+        //             end = Some(e);
+        //         }
+        //     }
+        //     file.set_bytes_range(start,end);
+        //
+        // }
+        let size = match tokio::fs::metadata(file.path).await {
+            Ok(meta) => meta.len() as usize,
+            Err(_) => return SendingFileResults::FileNotFound,
+        };
+        // keep a range that the handler has already set
+        if file.range.is_none() {
+            let range = self
+                .get_from_headers("Range")
+                .and_then(|h| parse_range(&h, size));
+            match range {
+                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
+                Some(Err(())) => {
+                    _ = self
+                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                        .await;
+                    return SendingFileResults::RangesNotSatisfied;
                 }
-            } else {}
-            if let Some(e) = range.next() {
-                if let Ok(e) = e.parse::<usize>() {
-                    end = Some(e);
-                }
+                None => {}
             }
-            file.set_bytes_range(start,end);
         }
         let mut  sender = self.sender();
-        sender.send_file(file).await
+
+        return sender.send_file(file).await;
     }
 
 
     /// getting the path from incoming request
     pub fn path(&self)->&str{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 let ref request = h2.request_batch.0;
                 request.uri().path()
@@ -1443,7 +1997,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting incoming request method
     pub fn method(&self)->&str{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 let ref request = h2.request_batch.0;
                 request.method().as_str()
@@ -1473,7 +2027,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// here you can get id value using this method
     pub  fn get_from_path_query(&self,key:&str)->Option<Cow<'_,str>>{
         match &self.protocol {
-            #[cfg(not(feature = "use_only_http1"))]
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
                 if let Some(pq)  = h2.path_query.as_ref() {
                     if let Some(v) = pq.get(key){

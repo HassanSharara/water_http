@@ -2,9 +2,9 @@
 use bytes::Buf;
 use h2::RecvStream;
 use http::Request;
-use crate::server::connection::BodyReadingBuffer;
+use crate::server::connection::{BodyReadingBuffer};
 use crate::server::errors::{ServerError, WaterErrors};
-use crate::server::HttpStream;
+use crate::server::{HttpStream};
 
 pub (crate) enum StreamBytesPuller<'a> {
     H1(H1BytesPuller<'a>),
@@ -61,26 +61,121 @@ impl <'a> BytesPuller <'a> {
                     if let Err(_) = callback(data) {
                         return  err
                     }
-                    return Ok(())
+                     Ok(())
                 } else {
                     let mut remaining = content_length;
-                    if let Err(_) = callback(left_bytes) {
-                        return  err
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("callback on left bytes len {}",left_bytes.len());
                     }
+                    if left_bytes.len() > 0 {
+                        if let Err(_) = callback(left_bytes) {
+                            return  err
+                        }
+                    }
+
+
                     remaining-=left_bytes.len();
+                    #[cfg(feature = "debugging")]
+                    {
+                        tracing::debug!("remaining is {remaining}");
+                    }
+                    // loop {
+                    //     if remaining == 0 {
+                    //         return  Ok(())
+                    //     }
+                    //     h1.reading_buffer.reserve(remaining.min(
+                    //         get_server_config().default_body_buffer_size
+                    //     ));
+                    //
+                    //     if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
+                    //         #[cfg(feature = "debugging")]
+                    //         {
+                    //             tracing::error!("calling from reading buffer has error");
+                    //         }
+                    //         return  err}
+                    //
+                    //     let data = h1.reading_buffer.chunk();
+                    //     #[cfg(feature = "debugging")]
+                    //     {
+                    //         tracing::info!("the red data from bytes puller is {} {:?}",
+                    //           data.len(),
+                    //             String::from_utf8_lossy(data)
+                    //         );
+                    //     }
+                    //     let to_index = content_length.min(data.len());
+                    //
+                    //     if callback(&data[..to_index]).is_err() { return  err}
+                    //
+                    //     remaining-=remaining.min(data.len());
+                    //     #[cfg(feature = "debugging")]
+                    //     {
+                    //         tracing::info!("remaining is {remaining}");
+                    //     }
+                    //     continue;
+                    // }
+
+
+                    // new version by me
                     loop {
                         if remaining == 0 {
                             return  Ok(())
                         }
-                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() { return  err}
+
+
+                        // if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
+                        //     #[cfg(feature = "debugging")]
+                        //     {
+                        //         tracing::error!("calling from reading buffer has error");
+                        //     }
+                        //     return  err
+                        // }
+                        h1.reading_buffer.default_reserve();
+                        match h1.reading_buffer.read_buf(h1.stream).await {
+                            Ok(0) | Err(_) => {
+                                return err
+                            }
+                            _ => {}
+                        }
 
                         let data = h1.reading_buffer.chunk();
-                        let to_index = content_length.min(data.len());
-                        if callback(&data[..to_index]).is_err() { return  err}
-                        
-                        remaining-=remaining.min(data.len());
+                        #[cfg(feature = "debugging")]
+                        {
+                            tracing::info!("the red data from bytes puller is {} {:?}",
+                              data.len(),
+                                String::from_utf8_lossy(data)
+                            );
+                        }
+                        let to_index = remaining.min(data.len());
+                        if callback(&data[..to_index]).is_err() { return err }
+                        remaining-= to_index;
+                        h1.reading_buffer.advance(to_index);
+                        #[cfg(feature = "debugging")]
+                        {
+                            tracing::info!("remaining is {remaining}");
+                        }
                         continue;
                     }
+
+                    // let mut remaining = content_length;
+                    // if callback(left_bytes).is_err() { return err }
+                    // remaining -= left_bytes.len();
+                    //
+                    // let mut seen = h1.reading_buffer.len();
+                    // while remaining > 0 {
+                    //     h1.reading_buffer.reserve(remaining.min(get_server_config()
+                    //         .default_body_buffer_size));
+                    //     match h1.reading_buffer.read_buf(h1.stream).await {
+                    //         Ok(0) | Err(_) => return err,
+                    //         Ok(_) => {}
+                    //     }
+                    //     let data = h1.reading_buffer.chunk();
+                    //     let take = remaining.min(data.len() - seen); // only the new bytes, capped
+                    //     if callback(&data[seen..seen + take]).is_err() { return err }
+                    //     remaining -= take;
+                    //     seen = data.len();
+                    // }
+                    //  Ok(())
                 }
             }
             StreamBytesPuller::H2(h2) => {
@@ -126,9 +221,9 @@ impl <'a> BytesPuller <'a> {
 
                 // If remaining is 0, we got everything perfectly.
                 if remaining == 0 {
-                    return Ok(());
+                     Ok(())
                 } else {
-                    return err;
+                     err
                 }
             }
         }
