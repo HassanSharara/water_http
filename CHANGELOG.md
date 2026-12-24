@@ -1,4 +1,7 @@
 ## [4.0.10] - 2026-12-02
+- update serde and serde_json versions
+
+## [4.0.10] - 2026-12-02
 
 ### 🚀 Added
 
