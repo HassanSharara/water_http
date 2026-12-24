@@ -1218,7 +1218,8 @@ dependencies = [
 
 [[package]]
 name = "water_http_utils"
-version = "0.4.2"
+version = "0.4.3"
+source = "git+https://github.com/HassanSharara/water_http_utils?rev=c0e6dce#c0e6dcef1e585ed51e96d8938b638389a8e5655a"
 dependencies = [
  "chrono",
  "memchr",
