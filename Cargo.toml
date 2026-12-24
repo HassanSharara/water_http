@@ -46,8 +46,8 @@ bytes = "1.12.1"
 integer_to_bytes = {version =  "0.2.2" }
 core_affinity = {version = "0.8.3" , optional = true}
 water_buffer = {version = "1.2.10" , features = ["bytes","unsafe_clone"]}
-#water_http_utils = { version = "0.4.1-beta.10", features = ["server"],git = "https://github.com/HassanSharara/water_http_utils"}
-water_http_utils = {rev = "c0e6dce",git = "https://github.com/HassanSharara/water_http_utils", version = "0.4.3",features = ["server"]}
+water_http_utils = { version = "0.4.3", features = ["server"]}
+#water_http_utils = {rev = "c0e6dce",git = "https://github.com/HassanSharara/water_http_utils", version = "0.4.3",features = ["server"]}
 #water_http_utils = {path = "/Users/hassansharara/work/projects/rust/h_crates/water/water_http_utils", version = "0.4.2",features = ["server"]}
 smallbox = "0.8.8"
 futures = "0.3.34"
