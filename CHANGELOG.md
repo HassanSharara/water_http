@@ -3,6 +3,8 @@
 - availability of closing connections and keeping it by features and default keep connection until close header comes on 
 - updates in the default buffer sizes and has been optimized to the highest performance 
 - fix bytes puller logic to handle as much as wanted bytes but not exceed the allowed ones
+- adding auto solve conflicts function in context so you could use it with general middleware to handle conflicts in all requests
+- fixing handling chunks when incoming request has transfer-chunked header 
 
 ### ⚡ Improved
 

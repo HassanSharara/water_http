@@ -11,7 +11,7 @@ use crate::http::request::MultipartStreamHolder::H1;
 use crate::http::status_code::HttpStatusCode;
 use crate::server::connection::BodyReadingBuffer;
 use crate::server::errors::{ServerError, WaterErrors};
-use crate::server::HttpStream;
+use crate::server::{get_server_config, HttpStream};
 use crate::util::split;
 
 /// implementing get functions from incoming request
@@ -176,9 +176,11 @@ impl <'a:'request,'request
             tracing::debug!("body reading buffer now is {:?}",String::from_utf8_lossy(self.body_reading_buffer.chunk()));
         }
         while rem > 0 {
-            if self.body_reading_buffer.capacity() < rem {
-                self.body_reading_buffer.reserve(rem);
-            }
+            self.body_reading_buffer.reserve(rem.min(
+                (get_server_config().default_body_buffer_size/2)
+                    .max( 1024)
+            ));
+
             match self.body_reading_buffer.read_buf(self.stream).await {
                 Ok(s) => {
                     #[cfg(feature = "debugging")]

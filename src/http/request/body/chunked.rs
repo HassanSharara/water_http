@@ -1,5 +1,7 @@
 #[cfg(feature = "accept_transfer_chunked")]
 use bytes::{Buf, Bytes};
+#[cfg(feature = "debugging")]
+use tracing::info;
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::http::request::{FieldCallBackResult, H1StreamHolder, MultipartStreamHolder};
 #[cfg(feature = "accept_transfer_chunked")]
@@ -375,6 +377,7 @@ async fn h1_chunk_detecting_on_stream(
                 if reader.is_empty()  {
                     #[cfg(feature = "debugging")]
                     tracing::info!("[Chunk Handler]: trying to read more data from stream ");
+                    reader.default_reserve();
                     if reader.read_buf(holder.stream).await.is_err() {return Err(())}
                     #[cfg(feature = "debugging")]
                     tracing::info!("[Chunk Handler]: after reading data from stream {:?}",String::from_utf8_lossy(reader.chunk()));
@@ -408,6 +411,7 @@ async fn h1_chunk_detecting_on_stream(
                                     tracing::debug!("trying to read more data"
                                     );
                                 }
+                                reader.default_reserve();
                                 if reader.read_buf(holder.stream).await.is_err() {return Err(())}
                                 #[cfg(feature = "debugging")]
                                 {
@@ -427,11 +431,35 @@ async fn h1_chunk_detecting_on_stream(
                                             String::from_utf8_lossy(c)
                                         );
                                     }
-
-                                    if !c.is_empty() {
-                                        if reader.read_buf(holder.stream).await.is_err() {
+                                    reader.default_reserve();
+                                    match reader.read_buf(holder.stream).await {
+                                        Ok(_s) => {
+                                            #[cfg(feature = "debugging")]
+                                            {
+                                                tracing::debug!("the red size from stream is {_s}");
+                                            }
+                                            if _s == 0 {return Err(())}
+                                        }
+                                        Err(_) => {
+                                            #[cfg(feature = "debugging")]
+                                            {
+                                                tracing::error!("[Chunked Handler] could not read from stream while last chunk detected is {:?}",
+                                              String::from_utf8_lossy(reader.chunk())
+                                            );
+                                            }
                                             return  Err(())
                                         }
+                                    }
+
+                                    #[cfg(feature = "debugging")]
+                                    {
+                                        info!("the data is {:?} when discarding '\r\n' the data is {:?} ",String::from_utf8_lossy(
+                                            reader.chunk()
+                                        ),
+                                        String::from_utf8_lossy(
+                                                &reader.chunk()[..index]
+                                            )
+                                        );
                                     }
                                     continue
                                 }
@@ -454,6 +482,7 @@ async fn h1_chunk_detecting_on_stream(
                                     return Ok(())
                                 }
                                 else if chunk_size > reader.len() {
+                                    reader.default_reserve();
                                     if reader.read_buf(holder.stream).await.is_err() {
                                         return Err(())
                                     }
@@ -476,10 +505,11 @@ async fn h1_chunk_detecting_on_stream(
 
                 if reader.is_empty()   {
                     #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: trying to read more data from stream ");
+                    info!("[Chunk Handler]: trying to read more data from stream ");
+                    reader.default_reserve();
                     if reader.read_buf(holder.stream).await.is_err() {return Err(())}
                     #[cfg(feature = "debugging")]
-                    tracing::info!("[Chunk Handler]: after reading data from stream {:?}",String::from_utf8_lossy(reader.chunk()));
+                    info!("[Chunk Handler]: after reading data from stream {:?}",String::from_utf8_lossy(reader.chunk()));
                 }
                 let data = reader.chunk();
                 if data.is_empty() {return Err(())}

@@ -1,8 +1,10 @@
 
 use std::collections::HashMap;
-use water_http::server::{HttpContext, ServerConfigurations};
+#[cfg(feature = "debugging")]
+use tracing::debug;
+use water_http::server::{HttpContext, MiddlewareResult, ServerConfigurations};
 use water_http::{functions_builder, InitControllersRoot, WaterController};
-
+use water_http::http::{HttpSenderTrait, ResponseData};
 use water_http::http::request::{DynamicBodyMap, DynamicBodyMapTrait, HttpGetterTrait, IBodyChunks, ParsingBodyMechanism, ParsingBodyResults};
 use water_http::http::status_code::HttpStatusCode;
 
@@ -25,6 +27,7 @@ fn main() {
     {
         let subscriber  = tracing_subscriber::FmtSubscriber::builder()
             .with_max_level(tracing::Level::DEBUG)
+            .with_max_level(tracing::Level::TRACE)
             .finish();
         tracing::subscriber::set_global_default(subscriber)
             .expect("no thing");
@@ -52,13 +55,59 @@ WaterController! {
     functions -> {
 
         hello(c){_=c.send_str("Hello, World!").await}
+        GET -> "/" -> g(context) {
+            _= context.send_str("Ok").await;
+        }
+        POST -> "/" -> n(context) [super::baseline11]
 
         POST -> "submit-form" -> url_encoded(context)[super::url_encoded]
         POST -> "upload" -> upload(context)[super::upload]
         POST -> "transfer-chunked" -> handle_chunked(context) [super::handle_chunked]
         POST -> "upload-bin" -> upload_bin(context) [super::upload_bin]
+        POST -> "baseline11" -> baseline11(context) [super::baseline11]
     }
+
+    middleware -> (context {
+
+        if context.auto_solve_conflicts().await.is_err(){
+            return     super::MiddlewareResult::Stop;
+        }
+            super::MiddlewareResult::Pass
+
+    })
 }
+
+
+async fn baseline11<H: Send, const HS: usize, const QS: usize>(ctx: &mut HttpContext<'_, H, HS, QS>) {
+
+    let bytes =
+    match  ctx.get_body_full_bytes().await {
+        Ok(Some(bytes)) => {bytes}
+        _ => {
+            let _ = ctx.send_str("err").await;
+            return
+        }
+    };
+
+    let bytes = unsafe{
+        std::slice::from_raw_parts(bytes.as_ptr() , bytes.len() )
+    };
+    // if let Some(te) = ctx.get_from_headers("Transfer-Encoding") {
+    //     if bytes.is_empty() && te.contains("chunked") {
+    //         _= ctx.send_status_code_as_final_response(HttpStatusCode::BAD_REQUEST).await;
+    //         return
+    //     }
+    // }
+
+    #[cfg(feature = "debugging")]
+    {
+        let path = ctx.path().to_string();
+        debug!("the body bytes is for {path} {:?}",String::from_utf8_lossy(bytes));
+    }
+    let mut sender = ctx.sender();
+    _=sender.send_data_as_final_response(ResponseData::Slice(bytes)).await;
+}
+
 
 async fn upload_bin<H:Send,const HS:usize,const QS:usize>(g:&mut HttpContext<'_,H,HS,QS> ){
     #[cfg(feature = "debugging")]

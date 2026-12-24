@@ -6,7 +6,7 @@ use bytes::Buf;
 // use twoway::find_bytes;
 use crate::http::request::MultiPartFormDataField;
 use crate::server::connection::BodyReadingBuffer;
-use crate::server::EACH_REQUEST_BODY_READING_BUFFER;
+use crate::server::{get_server_config, EACH_REQUEST_BODY_READING_BUFFER};
 use crate::util::{found_boundary_in, PatternExistResult};
 
 use super::{H1StreamHolder, H2StreamHolder};
@@ -156,7 +156,7 @@ impl<'a> MultipartData<'a> {
                                     self.reading_buffer.clear();
                                     self.reading_buffer.extend_from_slice(&h1.left_bytes[index..]);
                                     h1.left_bytes = &[];
-
+                                    self.reading_buffer.default_reserve();
                                     if self.reading_buffer.read_buf(h1.stream).await.is_err() {
                                         return Err(());
                                     }
@@ -235,9 +235,13 @@ impl<'a> MultipartData<'a> {
         };
 
         loop {
-            self.reading_buffer.reserve(EACH_REQUEST_BODY_READING_BUFFER / 2);
+            self.reading_buffer.reserve(
+                ((get_server_config().default_body_buffer_size/2)
+                    .max(1024)).min(EACH_REQUEST_BODY_READING_BUFFER / 2))
+            ;
             let have_enough = self.reading_buffer.bytes_red_by_buffer + left_bytes_len >= self.content_length;
                 if !have_enough {
+                    self.reading_buffer.default_reserve();
                     match self.reading_buffer.read_buf(h1.stream).await {
                         Ok(_) => {
                         }

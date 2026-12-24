@@ -329,7 +329,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
                     =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |chunk,data| {
+                        |_chunk,data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
@@ -464,6 +464,137 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
         }
     }
+
+    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
+    // With the `thread_shared_struct` feature, paste them into that impl block too.
+
+    /// Returns the status to answer with if the request is conflicting.
+    /// Single pass over the headers, no heap allocation.
+    fn detect_conflict(&self) -> Option<HttpStatusCode> {
+        // TODO: set from the request line if your parser exposes the HTTP version.
+        let http10 = false;
+
+        #[allow(unused_mut)]
+        let mut h2 = false;
+        #[allow(unused_mut)]
+        let mut authority: Option<&str> = None;
+        #[allow(unused_mut)]
+        let mut default_port: &[u8] = b":443";
+
+        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+        if let Protocol::Http2(c) = &self.protocol {
+            let uri = c.request_batch.0.uri();
+            h2 = true;
+            authority = uri.authority().map(|a| a.as_str());
+            if uri.scheme_str() == Some("http") {
+                default_port = b":80";
+            }
+        }
+
+        let mut bad: Option<HttpStatusCode> = None;
+        let mut length: Option<u64> = None;
+        let mut hosts = 0u32;
+        let mut has_te = false;
+        let mut chunked = false;
+
+        self.headers_for_each(|name, value| {
+            if bad.is_some() {
+                return;
+            }
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty()
+                || !name.bytes().all(token)
+                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+                return;
+            }
+
+            let value = value.trim_ascii();
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+
+            if is("content-length") {
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    let number = if item.iter().all(u8::is_ascii_digit) {
+                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    };
+                    match number {
+                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
+                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
+                    }
+                }
+            } else if is("transfer-encoding") {
+                has_te = true;
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    if chunked {
+                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
+                        return;
+                    }
+                    if !item.eq_ignore_ascii_case(b"chunked") {
+                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
+                        return;
+                    }
+                    chunked = true;
+                }
+            } else if is("host") {
+                hosts += 1;
+                if hosts > 1 {
+                    bad = Some(HttpStatusCode::BAD_REQUEST);
+                } else if let Some(a) = authority {
+                    let a = a.as_bytes();
+                    let a = a.strip_suffix(default_port).unwrap_or(a);
+                    let host = value.strip_suffix(default_port).unwrap_or(value);
+                    if !host.eq_ignore_ascii_case(a) {
+                        bad = Some(HttpStatusCode::BAD_REQUEST);
+                    }
+                }
+            } else if is("expect") {
+                if !value.eq_ignore_ascii_case(b"100-continue") {
+                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
+                }
+            } else if h2
+                && (is("connection")
+                || is("keep-alive")
+                || is("proxy-connection")
+                || is("upgrade")
+                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+            }
+        });
+
+        if bad.is_some() {
+            return bad;
+        }
+        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
+        let missing_host = !h2 && !http10 && hosts == 0;
+        if bad_framing || missing_host {
+            return Some(HttpStatusCode::BAD_REQUEST);
+        }
+        None
+    }
+
+    /// Detects a conflict and answers it. `Err` means a response was already sent.
+    pub async fn auto_solve_conflicts(&mut self) -> Result<(), ()> {
+        if let Some(status) = self.detect_conflict() {
+            self.send_status_code_as_final_response(status).await;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    // Then call it at the very top of `serve_ef_inner`, before routing:
+    //
+    //     if self.solve_conflicts().await.is_err() {
+    //         return ServingRequestResults::Stop;
+    //     }
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
         let body = self.get_body_full_bytes().await;
@@ -1177,7 +1308,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
                     =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |chunk,data| {
+                        |_chunk,data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
@@ -1330,6 +1461,134 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
         }
     }
+
+
+    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
+    // With the `thread_shared_struct` feature, paste them into that impl block too.
+
+    /// Returns the status to answer with if the request is conflicting.
+    /// Single pass over the headers, no heap allocation.
+    fn detect_conflict(&self) -> Option<HttpStatusCode> {
+        // TODO: set from the request line if your parser exposes the HTTP version.
+        let http10 = false;
+
+        #[allow(unused_mut)]
+        let mut h2 = false;
+        #[allow(unused_mut)]
+        let mut authority: Option<&str> = None;
+        #[allow(unused_mut)]
+        let mut default_port: &[u8] = b":443";
+
+        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+        if let Protocol::Http2(c) = &self.protocol {
+            let uri = c.request_batch.0.uri();
+            h2 = true;
+            authority = uri.authority().map(|a| a.as_str());
+            if uri.scheme_str() == Some("http") {
+                default_port = b":80";
+            }
+        }
+
+        let mut bad: Option<HttpStatusCode> = None;
+        let mut length: Option<u64> = None;
+        let mut hosts = 0u32;
+        let mut has_te = false;
+        let mut chunked = false;
+
+        self.headers_for_each(|name, value| {
+            if bad.is_some() {
+                return;
+            }
+            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if name.is_empty()
+                || !name.bytes().all(token)
+                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+                return;
+            }
+
+            let value = value.trim_ascii();
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+
+            if is("content-length") {
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    let number = if item.iter().all(u8::is_ascii_digit) {
+                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    };
+                    match number {
+                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
+                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
+                    }
+                }
+            } else if is("transfer-encoding") {
+                has_te = true;
+                for item in value.split(|&b| b == b',') {
+                    let item = item.trim_ascii();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    if chunked {
+                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
+                        return;
+                    }
+                    if !item.eq_ignore_ascii_case(b"chunked") {
+                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
+                        return;
+                    }
+                    chunked = true;
+                }
+            } else if is("host") {
+                hosts += 1;
+                if hosts > 1 {
+                    bad = Some(HttpStatusCode::BAD_REQUEST);
+                } else if let Some(a) = authority {
+                    let a = a.as_bytes();
+                    let a = a.strip_suffix(default_port).unwrap_or(a);
+                    let host = value.strip_suffix(default_port).unwrap_or(value);
+                    if !host.eq_ignore_ascii_case(a) {
+                        bad = Some(HttpStatusCode::BAD_REQUEST);
+                    }
+                }
+            } else if is("expect") {
+                if !value.eq_ignore_ascii_case(b"100-continue") {
+                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
+                }
+            } else if h2
+                && (is("connection")
+                || is("keep-alive")
+                || is("proxy-connection")
+                || is("upgrade")
+                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
+            {
+                bad = Some(HttpStatusCode::BAD_REQUEST);
+            }
+        });
+
+        if bad.is_some() {
+            return bad;
+        }
+        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
+        let missing_host = !h2 && !http10 && hosts == 0;
+        if bad_framing || missing_host {
+            return Some(HttpStatusCode::BAD_REQUEST);
+        }
+        None
+    }
+
+    /// Detects a conflict and answers it. `Err` means a response was already sent.
+    pub async fn solve_conflicts(&mut self) -> Result<(), ()> {
+        if let Some(status) = self.detect_conflict() {
+            self.send_status_code_as_final_response(status).await;
+            return Err(());
+        }
+        Ok(())
+    }
+
+
 
     /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{

@@ -433,7 +433,7 @@ impl  ConnectionStream {
                                               {
                                                   if contains_ignore_ascii_case(connection.as_ref(),"Close") {
                                                       if !response_buffer.is_empty() {
-                                                          _= handle_responding(&mut response_buffer,stream).await;
+                                                          _= flush_and_shutdown_write(&mut response_buffer,stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -459,7 +459,7 @@ impl  ConnectionStream {
                                             None => {
                                                 #[cfg(feature = "accept_transfer_chunked")]
                                                 if let Some(h) = context.get_from_headers("Transfer-Encoding"){
-                                                    if h == "chunked" {
+                                                    if h.contains("chunked") {
                                                         drop(h);
                                                         #[cfg(feature = "debugging")]
                                                         {
@@ -476,6 +476,7 @@ impl  ConnectionStream {
                                                 continue;
                                             }
                                             Some(content_length) => {
+
                                                 let content_length = *content_length;
                                                 reading_buffer.advance(total_request_size);
                                                 let mut rem = content_length;
@@ -775,7 +776,10 @@ impl  ConnectionStream {
                                           {
                                               if crate::server::connection::contains_ignore_ascii_case(connection.as_ref(), "Close") {
                                                   if !response_buffer.is_empty() {
-                                                      _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+
+                                                      _= handle_responding(
+                                                          unsafe{response_buffer.unsafe_clone()},
+                                                          stream).await;
                                                   }
                                                   break 'main_loop;
                                               }
@@ -785,8 +789,9 @@ impl  ConnectionStream {
                                           {
                                               if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
                                                   if !response_buffer.is_empty() {
-                                                      _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
-                                                  }
+                                                      _= crate::server::connection::handle_responding(
+                                                          unsafe{response_buffer.unsafe_clone()},
+                                                          stream).await;                                                  }
                                                   break 'main_loop;
                                               }
                                           }
@@ -804,7 +809,7 @@ impl  ConnectionStream {
                                                   if let Some(h) = context.get_from_headers("Transfer-Encoding"){
 
 
-                                                      if h == "chunked" {
+                                                      if h.contains("chunked") {
                                                           drop(h);
                                                           #[cfg(feature = "debugging")]
                                                           {
@@ -1005,6 +1010,12 @@ impl  ConnectionStream {
 pub (crate) async fn handle_responding<'e>
 (response_buf:BytesMut,stream:&mut HttpStream) ->Result<BytesMut,&'e str>{
 
+    #[cfg(feature = "debugging")]
+    {
+        tracing::trace!("[Response] Sending to The client {:?}",
+          String::from_utf8_lossy(response_buf.chunk())
+        );
+    }
     match stream {
         #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
         HttpStream::AsyncSecure(h) => {
@@ -1029,6 +1040,12 @@ pub (crate) async fn handle_responding<'e,
 
 >
 (response_buf:&mut BytesMut,stream:&mut Stream) ->Result<(),&'e str>{
+    #[cfg(feature = "debugging")]
+    {
+        tracing::trace!("[Response] Sending to The client {:?}",
+          String::from_utf8_lossy(response_buf.chunk())
+        );
+    }
     if let Err(_) = stream.write_all(&response_buf).await {
         return Err("can not write data to given buffer");
     }
@@ -1070,10 +1087,15 @@ impl BodyReadingBuffer {
         self.buffer.reserve(len);
     }
 
-    #[inline(always)]
-    pub (crate) fn capacity(&self) -> usize {
-        self.buffer.cap()
+    pub (crate) fn default_reserve(&mut self){
+        let l =  (get_server_config().default_body_buffer_size/4)
+            .max( 1024);
+        self.reserve(l);
     }
+    // #[inline(always)]
+    // pub (crate) fn capacity(&self) -> usize {
+    //     self.buffer.cap()
+    // }
 
 
     #[inline(always)]
@@ -1149,6 +1171,23 @@ impl BodyReadingBuffer {
     }
 
 
+}
+
+
+#[cfg(not(feature = "use_io_uring"))]
+async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut HttpStream) {
+    if !response_buffer.is_empty() {
+        let _ = handle_responding(response_buffer, stream).await;
+    }
+    match stream {
+        #[cfg(feature = "support_tls")]
+        HttpStream::AsyncSecure(s) => {
+            let _ = s.shutdown().await;
+        }
+        HttpStream::Async(s) => {
+            let _ = s.shutdown().await;
+        }
+    }
 }
 
 

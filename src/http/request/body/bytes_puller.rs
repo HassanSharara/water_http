@@ -4,7 +4,7 @@ use h2::RecvStream;
 use http::Request;
 use crate::server::connection::{BodyReadingBuffer};
 use crate::server::errors::{ServerError, WaterErrors};
-use crate::server::{get_server_config, HttpStream};
+use crate::server::{HttpStream};
 
 pub (crate) enum StreamBytesPuller<'a> {
     H1(H1BytesPuller<'a>),
@@ -68,9 +68,12 @@ impl <'a> BytesPuller <'a> {
                     {
                         tracing::debug!("callback on left bytes len {}",left_bytes.len());
                     }
-                    if let Err(_) = callback(left_bytes) {
-                        return  err
+                    if left_bytes.len() > 0 {
+                        if let Err(_) = callback(left_bytes) {
+                            return  err
+                        }
                     }
+
 
                     remaining-=left_bytes.len();
                     #[cfg(feature = "debugging")]
@@ -118,17 +121,16 @@ impl <'a> BytesPuller <'a> {
                         if remaining == 0 {
                             return  Ok(())
                         }
-                        h1.reading_buffer.reserve(remaining.min(
-                            get_server_config().default_body_buffer_size
-                        ));
 
-                        if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
-                            #[cfg(feature = "debugging")]
-                            {
-                                tracing::error!("calling from reading buffer has error");
-                            }
-                            return  err
-                        }
+
+                        // if h1.reading_buffer.read_buf(h1.stream).await.is_err() {
+                        //     #[cfg(feature = "debugging")]
+                        //     {
+                        //         tracing::error!("calling from reading buffer has error");
+                        //     }
+                        //     return  err
+                        // }
+                        h1.reading_buffer.default_reserve();
                         match h1.reading_buffer.read_buf(h1.stream).await {
                             Ok(0) | Err(_) => {
                                 return err
@@ -146,7 +148,7 @@ impl <'a> BytesPuller <'a> {
                         }
                         let to_index = remaining.min(data.len());
                         if callback(&data[..to_index]).is_err() { return err }
-                        remaining-=remaining.min(data.len());
+                        remaining-= to_index;
                         h1.reading_buffer.advance(to_index);
                         #[cfg(feature = "debugging")]
                         {

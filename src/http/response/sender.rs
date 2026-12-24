@@ -555,6 +555,7 @@ for HttpSender<'a,'context,HEADERS_COUNT,QUERY_COUNT>
 
     #[inline(always)]
     fn send_data_partial(&mut self, data: ResponseData) {
+        // self.send_status_code(HttpStatusCode::PARTIAL_CONTENT);
         match self {
             HttpSender::H1(h1) => h1.send_data_partial(data),
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
@@ -564,6 +565,7 @@ for HttpSender<'a,'context,HEADERS_COUNT,QUERY_COUNT>
 
     #[inline(always)]
     async fn send_data_as_final_response(&mut self, data: ResponseData<'_>) -> Result<(),()> {
+        self.send_status_code(HttpStatusCode::OK);
         match self {
             HttpSender::H1(h1) => h1.send_data_as_final_response(data).await,
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
@@ -591,6 +593,7 @@ for HttpSender<'a,'context,HEADERS_COUNT,QUERY_COUNT>
 
     #[inline(always)]
     async fn send_json<JSON: Serialize>(&mut self, value: &JSON) -> serde_json::Result<()> {
+        self.send_status_code(HttpStatusCode::OK);
         match self {
             HttpSender::H1(h1) => h1.send_json(value).await,
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
@@ -600,6 +603,7 @@ for HttpSender<'a,'context,HEADERS_COUNT,QUERY_COUNT>
 
     #[inline(always)]
     async fn send_str(&mut self, data: &'static str) -> Result<(),()> {
+        self.send_status_code(HttpStatusCode::OK);
         match self {
             HttpSender::H1(h1) => h1.send_str(data).await,
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
