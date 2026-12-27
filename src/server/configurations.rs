@@ -199,6 +199,8 @@ pub struct ServerConfigurations {
     pub backlog:u32,
     /// defining the max size for handling single request
     pub max_request_size:usize,
+    /// defining the max size for handling request body
+    pub max_body_size:usize,
     #[cfg(feature = "apply_serving_request_timeout")]
     pub max_request_timeout_in_seconds:u64,
     // /// setting the max headers length will specify how many headers we would read from incoming request
@@ -253,6 +255,7 @@ impl ServerConfigurations {
             tls_ports:vec![],
             backlog:1028,
             max_request_size:100_000_000,
+            max_body_size:1024 * 10,
             listeners_count:1,
             #[cfg(feature = "apply_serving_request_timeout")]
             max_request_timeout_in_seconds:20,
