@@ -1366,14 +1366,14 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
-    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+    pub unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
         match &mut self.protocol { Protocol::Http1(h) => {
             h.response_buffer
         } }
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+    pub unsafe fn get_write_buffer(&mut self)->  BytesMut{
         match &mut self.protocol { Protocol::Http1(h) => {
             h.response_buffer.unsafe_clone()
         } }
