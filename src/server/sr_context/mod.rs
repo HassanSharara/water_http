@@ -413,7 +413,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
             {
                 if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
-                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                    return bad()
                 }
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
@@ -425,7 +425,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                             Ok(None)
                         }
                     ).await;
-                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    if handling_chunk.is_err() {return bad()}
                     self.body_bytes_holder = Some(full_bytes);
                     return Some(Ok(self.body_bytes_holder.as_ref().unwrap()))
                 }
