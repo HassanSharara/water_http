@@ -284,14 +284,14 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
-    unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
+    pub unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
         match &mut self.protocol { Protocol::Http1(h) => {
             h.response_buffer
         } }
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    unsafe fn get_write_buffer(&mut self)->  BytesMut{
+    pub unsafe fn get_write_buffer(&mut self)->  BytesMut{
         match &mut self.protocol { Protocol::Http1(h) => {
             h.response_buffer.unsafe_clone()
         } }
@@ -388,6 +388,86 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+    /// Returns the full request body, reading any missing part from the connection.
+    ///
+    /// The body is buffered in memory, so later calls return it without
+    /// reading from the network again.
+    ///
+    /// # Returns
+    /// - `Some(Ok(body))`: the body was read successfully.
+    /// - `Some(Err(_))`: the body exceeds `MAX_BODY`, the read failed, or the
+    ///   HTTP/1 client disconnected before sending all of it.
+    /// - `None`: HTTP/1 only, when `content_length()` returns `None`.
+    ///   Chunked bodies are not decoded here.
+    ///
+    /// # Cancel safety
+    /// For HTTP/1, partial data stays in `body_reading_buffer`, so a later call
+    /// can resume (assuming `read_len` is cancel safe). For HTTP/2, dropping the
+    /// future midway loses the chunks already received.
+    pub async fn get_body_bytes_ef(&mut self) -> Option<Result<&'_ [u8], WaterErrors<'_>>> {
+        // Upper limit on body size, to stop clients from exhausting memory.
+        const MAX_BODY: usize = 2 * 1024 * 1024; // 2 MiB
+        let bad = || Some(Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)));
+
+        match &mut self.protocol {
+            Protocol::Http1(context) => {
+                let content_length = context.content_length()?.clone();
+                if content_length > MAX_BODY {
+                    return bad();
+                }
+                // Bytes already received along with the request headers.
+                let left_bytes: &'a [u8] = context.left_bytes;
+                // Must be cleared between requests on the same connection.
+                let bf = &mut context.body_reading_buffer;
+
+                if bf.is_empty() {
+                    // Fast path: the whole body is already here, so no copy is needed.
+                    if left_bytes.len() >= content_length {
+                        return Some(Ok(&left_bytes[..content_length]));
+                    }
+                    // Keep the part we have, with room for the rest.
+                    bf.reserve(content_length);
+                    bf.extend_from_slice(left_bytes);
+                }
+
+                // One read may return only part of the body, so loop until complete.
+                while bf.len() < content_length {
+                    // Never read past this body, so the next pipelined request stays in the socket.
+                    let rem = content_length - bf.len();
+                    match bf.read_len(context.stream, rem as u64).await {
+                        // Ok(0) means the client closed the connection early.
+                        Ok(0) | Err(_) => return bad(),
+                        Ok(_) => {}
+                    }
+                }
+                Some(Ok(&context.body_reading_buffer[..content_length]))
+            }
+            #[cfg(not(feature = "use_only_http1"))]
+            Protocol::Http2(context) => {
+                // Read the stream only once; later calls use the cached bytes.
+                if self.body_bytes_holder.is_none() {
+                    let body = context.request_batch.0.body_mut();
+                    let mut data = Vec::new();
+
+                    // Collect DATA frames until the client finishes the stream.
+                    while let Some(chunk) = body.data().await {
+                        let Ok(chunk) = chunk else { return bad() };
+                        // Check the size before appending.
+                        if data.len() + chunk.len() > MAX_BODY {
+                            return bad();
+                        }
+                        data.extend_from_slice(&chunk);
+                        // Give the capacity back so the client can keep sending.
+                        if body.flow_control().release_capacity(chunk.len()).is_err() {
+                            return bad();
+                        }
+                    }
+                    self.body_bytes_holder = Some(data);
+                }
+                self.body_bytes_holder.as_deref().map(Ok)
+            }
+        }
+    }
 
     /// Returns the full request body, decompressed when the client compressed it.
     ///
@@ -1367,6 +1447,87 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
+
+    /// Returns the full request body, reading any missing part from the connection.
+    ///
+    /// The body is buffered in memory, so later calls return it without
+    /// reading from the network again.
+    ///
+    /// # Returns
+    /// - `Some(Ok(body))`: the body was read successfully.
+    /// - `Some(Err(_))`: the body exceeds `MAX_BODY`, the read failed, or the
+    ///   HTTP/1 client disconnected before sending all of it.
+    /// - `None`: HTTP/1 only, when `content_length()` returns `None`.
+    ///   Chunked bodies are not decoded here.
+    ///
+    /// # Cancel safety
+    /// For HTTP/1, partial data stays in `body_reading_buffer`, so a later call
+    /// can resume (assuming `read_len` is cancel safe). For HTTP/2, dropping the
+    /// future midway loses the chunks already received.
+    pub async fn get_body_bytes_ef(&mut self) -> Option<Result<&'_ [u8], WaterErrors<'_>>> {
+        // Upper limit on body size, to stop clients from exhausting memory.
+        const MAX_BODY: usize = 2 * 1024 * 1024; // 2 MiB
+        let bad = || Some(Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)));
+
+        match &mut self.protocol {
+            Protocol::Http1(context) => {
+                let content_length = context.content_length()?.clone();
+                if content_length > MAX_BODY {
+                    return bad();
+                }
+                // Bytes already received along with the request headers.
+                let left_bytes: &'a [u8] = context.left_bytes;
+                // Must be cleared between requests on the same connection.
+                let bf = &mut context.body_reading_buffer;
+
+                if bf.is_empty() {
+                    // Fast path: the whole body is already here, so no copy is needed.
+                    if left_bytes.len() >= content_length {
+                        return Some(Ok(&left_bytes[..content_length]));
+                    }
+                    // Keep the part we have, with room for the rest.
+                    bf.reserve(content_length);
+                    bf.extend_from_slice(left_bytes);
+                }
+
+                // One read may return only part of the body, so loop until complete.
+                while bf.len() < content_length {
+                    // Never read past this body, so the next pipelined request stays in the socket.
+                    let rem = content_length - bf.len();
+                    match bf.read_len(context.stream, rem as u64).await {
+                        // Ok(0) means the client closed the connection early.
+                        Ok(0) | Err(_) => return bad(),
+                        Ok(_) => {}
+                    }
+                }
+                Some(Ok(&context.body_reading_buffer[..content_length]))
+            }
+            #[cfg(not(feature = "use_only_http1"))]
+            Protocol::Http2(context) => {
+                // Read the stream only once; later calls use the cached bytes.
+                if self.body_bytes_holder.is_none() {
+                    let body = context.request_batch.0.body_mut();
+                    let mut data = Vec::new();
+
+                    // Collect DATA frames until the client finishes the stream.
+                    while let Some(chunk) = body.data().await {
+                        let Ok(chunk) = chunk else { return bad() };
+                        // Check the size before appending.
+                        if data.len() + chunk.len() > MAX_BODY {
+                            return bad();
+                        }
+                        data.extend_from_slice(&chunk);
+                        // Give the capacity back so the client can keep sending.
+                        if body.flow_control().release_capacity(chunk.len()).is_err() {
+                            return bad();
+                        }
+                    }
+                    self.body_bytes_holder = Some(data);
+                }
+                self.body_bytes_holder.as_deref().map(Ok)
+            }
+        }
+    }
 
     /// Returns the full request body, decompressed when the client compressed it.
     ///

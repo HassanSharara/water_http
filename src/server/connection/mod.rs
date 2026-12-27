@@ -1171,6 +1171,23 @@ impl BodyReadingBuffer {
         }
          res
     }
+    
+    
+    #[cfg(not(feature = "use_io_uring"))]
+    #[inline(always)]
+    pub (crate) async fn read_len<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream,t:u64) ->  tokio::io::Result<usize>
+       {
+        // reserve_buf(&mut self.buffer);
+        let res =  stream.take(t).read_buf(&mut self.buffer).await;
+        if let Ok(s) = res {
+            #[cfg(feature = "debugging")]
+            {
+                debug!("the red data from buffer is {} {} ",self.buffer.len(),String::from_utf8_lossy(&self.buffer))
+            }
+            self.bytes_red_by_buffer +=s;
+        }
+         res
+    }
 
 
 }
