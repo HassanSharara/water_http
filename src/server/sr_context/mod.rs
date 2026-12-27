@@ -1472,6 +1472,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
 
+
     /// Returns the full request body, reading any missing part from the connection.
     ///
     /// The body is buffered in memory, so later calls return it without
@@ -1479,7 +1480,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// # Returns
     /// - `Some(Ok(body))`: the body was read successfully.
-    /// - `Some(Err(_))`: the body exceeds `max_body`, the read failed, or the
+    /// - `Some(Err(_))`: the body exceeds `MAX_BODY`, the read failed, or the
     ///   HTTP/1 client disconnected before sending all of it.
     /// - `None`: HTTP/1 only, when `content_length()` returns `None`.
     ///   Chunked bodies are not decoded here.
@@ -1489,10 +1490,34 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// can resume (assuming `read_len` is cancel safe). For HTTP/2, dropping the
     /// future midway loses the chunks already received.
     pub async fn get_body_bytes_ef(&mut self) -> Option<Result<&'_ [u8], WaterErrors<'_>>> {
-        // Upper limit on body size, to stop clients from exhausting memory.
         let max_body: usize = get_server_config().max_request_size; // 2 MiB
         let bad = || Some(Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)));
 
+        #[cfg(feature = "accept_transfer_chunked")]
+        {
+            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
+            {
+                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                }
+                let mut getter = self.getter();
+                let mut full_bytes = Vec::with_capacity(128);
+                if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
+                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    let handling_chunk = chunk_reader.on_chunk_detected(
+                        |_chunk,data| {
+                            full_bytes.extend_from_slice(data);
+                            Ok(None)
+                        }
+                    ).await;
+                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    self.body_bytes_holder = Some(full_bytes);
+                    return Some(Ok(self.body_bytes_holder.as_ref().unwrap()))
+                }
+
+
+            }
+        }
         match &mut self.protocol {
             Protocol::Http1(context) => {
                 let content_length = context.content_length()?.clone();
@@ -1552,6 +1577,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
         }
     }
+
 
     /// Returns the full request body, decompressed when the client compressed it.
     ///
