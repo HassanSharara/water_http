@@ -733,6 +733,8 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
 
     #[inline]
     async fn send_data_as_final_response(&mut self, data: ResponseData<'_>) -> Result<(),()> {
+
+
         #[cfg(feature = "auto_encode_response")]
         let ref en_configurations = get_server_config().responding_encoding_configurations;
 

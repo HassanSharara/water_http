@@ -11,14 +11,17 @@ use std::pin::Pin;
 #[cfg(not(feature = "use_io_uring"))]
 use std::task::{Context, Poll};
 // use bytes:: BytesMut;
-use  water_buffer::WaterBuffer as BM; type BytesMut = BM<u8>;
+use water_buffer::WaterBuffer as BM;
+
+type BytesMut = BM<u8>;
+
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use bytes::Bytes;
 
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use h2::RecvStream;
 #[cfg(not(feature = "use_io_uring"))]
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf,AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, AsyncReadExt};
 
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use h2::server::SendResponse;
@@ -35,7 +38,7 @@ use tokio::net::TcpStream;
 use crate::http::Http2Sender;
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use crate::http::request::Http2Getter;
-use crate::http::{FileRSender,SendingFileResults};
+use crate::http::{FileRSender, SendingFileResults};
 #[cfg(feature = "lazy_response")]
 use crate::http::LazyResponse;
 use crate::http::{Http1Sender, HttpSender, HttpSenderTrait, request::IncomingRequest, ResponseData};
@@ -48,100 +51,100 @@ use crate::server::errors::{ServerError, WaterErrors};
 use crate::server::matcher::Matcher;
 #[cfg(feature = "use_only_http1")]
 use water_http_utils::request::headers::HeaderValue;
+use water_http_utils::request::HttpMethod;
 use crate::server::encoding::{ContentDecoder};
 pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::util::contains_ignore_ascii_case;
 use crate::util::parse_range;
-pub (crate) enum Protocol<'a,const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize>{
-    #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-    Http2(Http2Context<'a,>),
-    Http1(Http1Context<'a,HEADERS_COUNT,PATH_QUERY_COUNT>)
-}
-impl <'a,const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize>  Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT> {
 
+pub(crate) enum Protocol<'a, const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize> {
+    #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+    Http2(Http2Context<'a, >),
+    Http1(Http1Context<'a, HEADERS_COUNT, PATH_QUERY_COUNT>),
+}
+
+impl<'a, const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize> Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[cfg(feature = "use_io_uring")]
-    pub (crate) fn from_http1_context(context:Http1Context<'a,HEADERS_COUNT,PATH_QUERY_COUNT>)
-    ->Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
+    pub(crate) fn from_http1_context(context: Http1Context<'a, HEADERS_COUNT, PATH_QUERY_COUNT>)
+                                     -> Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         Protocol::Http1(context)
     }
 
     #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-    pub (crate) fn from_http2_context(context:Http2Context<'a,>)
-    ->Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
+    pub(crate) fn from_http2_context(context: Http2Context<'a, >)
+                                     -> Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         Protocol::Http2(context)
     }
 }
 
 
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-
-pub (crate) struct  Http2Context<'a> {
-    pub request_batch:(Request<RecvStream>,SendResponse<Bytes>),
-    content_length:Option<usize>,
-    reading_buffer:&'a mut BodyReadingBuffer,
-    path_query:Option<HashMap<String,String>>,
+pub(crate) struct Http2Context<'a> {
+    pub request_batch: (Request<RecvStream>, SendResponse<Bytes>),
+    content_length: Option<usize>,
+    reading_buffer: &'a mut BodyReadingBuffer,
+    path_query: Option<HashMap<String, String>>,
     #[cfg(feature = "accept_transfer_chunked")]
-    to_advance:Option<usize>
+    to_advance: Option<usize>,
 }
-#[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 
- fn parse_query_string_to_map(query:Option<&str>,map:&mut Option<HashMap<String,String>>){
-     let mut query = match query {
-         None => { return }
-         Some(q) => {q}
-     };
-     if query.starts_with("?") {
-         if query.len() > 2 {
-             query = &query[1..];
-         }
-     }
-     let splitter = query.split("&");
-     for q in splitter {
-         let s :Vec<&str> = q.split("=").collect();
-         if s.len() != 2 {continue}
-         match map {
-             None => {
-                 let mut m = HashMap::new();
-                 m.insert(s.first().unwrap().to_string(),s.last().unwrap().to_string());
-                 *map = Some(m);
-             }
-             Some(m) => {
-                 m.insert(s.first().unwrap().to_string(),s.last().unwrap().to_string());
-             }
-         }
-     }
- }
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+fn parse_query_string_to_map(query: Option<&str>, map: &mut Option<HashMap<String, String>>) {
+    let mut query = match query {
+        None => { return; }
+        Some(q) => { q }
+    };
+    if query.starts_with("?") {
+        if query.len() > 2 {
+            query = &query[1..];
+        }
+    }
+    let splitter = query.split("&");
+    for q in splitter {
+        let s: Vec<&str> = q.split("=").collect();
+        if s.len() != 2 { continue; }
+        match map {
+            None => {
+                let mut m = HashMap::new();
+                m.insert(s.first().unwrap().to_string(), s.last().unwrap().to_string());
+                *map = Some(m);
+            }
+            Some(m) => {
+                m.insert(s.first().unwrap().to_string(), s.last().unwrap().to_string());
+            }
+        }
+    }
+}
 
+#[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 impl<'a> Http2Context<'a> {
-
-    pub (crate) fn new(request_batch:(Request<RecvStream>,SendResponse<Bytes>),reading_buffer:&'a mut BodyReadingBuffer)->Self{
+    pub(crate) fn new(request_batch: (Request<RecvStream>, SendResponse<Bytes>), reading_buffer: &'a mut BodyReadingBuffer) -> Self {
         let mut path_query = None;
-        parse_query_string_to_map(request_batch.0.uri().query(),&mut path_query);
+        parse_query_string_to_map(request_batch.0.uri().query(), &mut path_query);
         Http2Context {
             request_batch,
-            content_length:None,
+            content_length: None,
             reading_buffer,
             path_query,
             #[cfg(feature = "accept_transfer_chunked")]
 
-            to_advance:None
+            to_advance: None,
         }
     }
 
-    pub (crate) fn get_from_headers(&self,key:&str)->Option<&[u8]>{
-        let ref request =  self.request_batch.0;
+    pub(crate) fn get_from_headers(&self, key: &str) -> Option<&[u8]> {
+        let ref request = self.request_batch.0;
         if let Some(cl) = request.headers().get(key) {
-           return Some(cl.as_bytes())
+            return Some(cl.as_bytes());
         }
         None
     }
-    pub (crate) fn get_from_headers_as_str(&self,key:&str)->Option<&str>{
-        let ref request =  self.request_batch.0;
+    pub(crate) fn get_from_headers_as_str(&self, key: &str) -> Option<&str> {
+        let ref request = self.request_batch.0;
         if let Some(cl) = request.headers().get(key) {
             if let Ok(cl) = cl.to_str() {
                 return Some(cl);
@@ -149,30 +152,29 @@ impl<'a> Http2Context<'a> {
         }
         None
     }
-    pub (crate) fn content_length(&mut self)->Option<&usize>{
-        if self.content_length.is_some() { return  self.content_length.as_ref();}
-      if let Some(cl) = self.get_from_headers_as_str("Content-Length") {
-          if let Ok(cl) = cl.parse::<usize>() {
-               self.content_length =   Some(cl);
-              return  self.content_length.as_ref();
-          }
-      }
+    pub(crate) fn content_length(&mut self) -> Option<&usize> {
+        if self.content_length.is_some() { return self.content_length.as_ref(); }
+        if let Some(cl) = self.get_from_headers_as_str("Content-Length") {
+            if let Ok(cl) = cl.parse::<usize>() {
+                self.content_length = Some(cl);
+                return self.content_length.as_ref();
+            }
+        }
         None
     }
 
     /// getter is for getting data from incoming request like body and request quires
-    pub fn getter(&mut self)->Http2Getter<'_>{
-        let  content_length = *self.content_length().unwrap_or(&0);
+    pub fn getter(&mut self) -> Http2Getter<'_> {
+        let content_length = *self.content_length().unwrap_or(&0);
 
 
         Http2Getter {
-            batch:&mut self.request_batch.0,
+            batch: &mut self.request_batch.0,
             content_length,
-            reading_buffer:self.reading_buffer,
+            reading_buffer: self.reading_buffer,
             #[cfg(feature = "accept_transfer_chunked")]
-            to_advance:&mut self.to_advance
+            to_advance: &mut self.to_advance,
         }
-
     }
 }
 
@@ -181,29 +183,28 @@ impl<'a> Http2Context<'a> {
 pub struct HttpContext<
     'a,
     #[cfg(feature = "use_tokio_send")]
-    H:Send + 'static,
+    H: Send + 'static,
     #[cfg(not(feature = "use_tokio_send"))]
-    H:'static,
+    H: 'static,
     #[cfg(not(feature = "use_tokio_send"))]
-    SHARED:Clone + 'static,
+    SHARED: Clone + 'static,
     #[cfg(feature = "use_tokio_send")]
-    SHARED:Clone + Send + 'static,
-    const HEADERS_COUNT:usize,
-    const PATH_QUERY_COUNT:usize,
-
+    SHARED: Clone + Send + 'static,
+    const HEADERS_COUNT: usize,
+    const PATH_QUERY_COUNT: usize,
 >
 {
     /// for holding data trough multiple middlewares and functions or handlers
-    pub holder:Option<H>,
-    pub(crate) protocol: Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-    peer:&'a SocketAddr,
+    pub holder: Option<H>,
+    pub(crate) protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+    peer: &'a SocketAddr,
     /// saving generic parameters injected with requested path
-    pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    pub body_bytes_holder:Option<Vec<u8>>,
-    pub thread_shared_struct:Option<SHARED>,
+    pub path_params_map: UnsafeCell<Option<HashMap<String, String>>>,
+    pub body_bytes_holder: Option<Vec<u8>>,
+    pub thread_shared_struct: Option<SHARED>,
     #[cfg(feature = "lazy_response")]
-    pub lazy_response:Option<LazyResponse>,
-    context_accessories: ContextAccessories<HEADERS_COUNT,PATH_QUERY_COUNT>
+    pub lazy_response: Option<LazyResponse>,
+    context_accessories: ContextAccessories<HEADERS_COUNT, PATH_QUERY_COUNT>,
 }
 
 
@@ -212,89 +213,102 @@ pub struct HttpContext<
 /// that help providing very fast handling framework for all http requests types
 pub struct HttpContext<
     'a,
-    H:'static,
-    const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize>
+    H: 'static,
+    const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize>
 {
     /// for holding data trough multiple middlewares and functions or handlers
-    pub holder:Option<H>,
-    pub(crate) protocol: Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-    peer:&'a SocketAddr,
+    pub holder: Option<H>,
+    pub(crate) protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+    peer: &'a SocketAddr,
     /// saving generic parameters injected with requested path
-    pub path_params_map:UnsafeCell<Option<HashMap<String,String>>>,
-    pub body_bytes_holder:Option<Vec<u8>>,
+    pub path_params_map: UnsafeCell<Option<HashMap<String, String>>>,
+    pub body_bytes_holder: Option<Vec<u8>>,
     #[cfg(feature = "lazy_response")]
-    pub lazy_response:Option<LazyResponse>,
-    context_accessories: ContextAccessories<HEADERS_COUNT,PATH_QUERY_COUNT>
+    pub lazy_response: Option<LazyResponse>,
+    context_accessories: ContextAccessories<HEADERS_COUNT, PATH_QUERY_COUNT>,
 }
 
 
 #[cfg(not(feature = "thread_shared_struct"))]
-impl <'a,
+impl<'a,
     #[cfg(feature = "use_tokio_send")]
-    H:Send + 'static,
+    H: Send + 'static,
     #[cfg(not(feature = "use_tokio_send"))]
     H,
-    const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize>
-HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
+    const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize>
+HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[inline(always)]
     /// for getting connected socket Address
     /// # return `&SocketAddr`
-    pub fn get_peer_socket(&self)->&SocketAddr {
+    pub fn get_peer_socket(&self) -> &SocketAddr {
         self.peer
     }
 
     #[cfg(feature = "lazy_response")]
     #[inline(always)]
-    pub fn set_lazy_response(&mut self,res:LazyResponse){
+    pub fn set_lazy_response(&mut self, res: LazyResponse) {
         self.lazy_response = Some(res);
     }
-    pub (crate) fn new(
-        protocol: Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-        socket:&'a SocketAddr
-    )->
-        HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>
+    pub(crate) fn new(
+        protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+        socket: &'a SocketAddr,
+    ) ->
+        HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT>
     {
         #[cfg(not(feature = "lazy_response"))]
         {
-            return   HttpContext {holder:None,protocol,peer:socket,path_params_map:UnsafeCell::new(None)
-                ,body_bytes_holder:None,
-                context_accessories:ContextAccessories::default()
+            return HttpContext {
+                holder: None,
+                protocol,
+                peer: socket,
+                path_params_map: UnsafeCell::new(None)
+                ,
+                body_bytes_holder: None,
+                context_accessories: ContextAccessories::default(),
             };
         }
         #[cfg(feature = "lazy_response")]
-        HttpContext {holder:None,protocol,peer:socket,path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
-         lazy_response:None,
-            context_accessories:ContextAccessories::default()
-
+        HttpContext {
+            holder: None,
+            protocol,
+            peer: socket,
+            path_params_map: UnsafeCell::new(None),
+            body_bytes_holder: None,
+            lazy_response: None,
+            context_accessories: ContextAccessories::default(),
         }
     }
 
     #[inline(always)]
     /// returning getter struct for getting info from incoming request very easley and
     /// for making a less ram usage for better performance
-    pub fn getter<'f>(&'f mut self)->HttpGetter<'f,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
+    pub fn getter<'f>(&'f mut self) -> HttpGetter<'f, 'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-            Protocol::Http2(h2) => {HttpGetter::H2(h2.getter())}
-            Protocol::Http1(h1) => {HttpGetter::H1(h1.getter())}
+            Protocol::Http2(h2) => { HttpGetter::H2(h2.getter()) }
+            Protocol::Http1(h1) => { HttpGetter::H1(h1.getter()) }
         }
     }
 
 
-    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
-    pub unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
-        match &mut self.protocol { Protocol::Http1(h) => {
-            h.response_buffer
-        } }
+    #[cfg(all(feature = "use_only_http1", not(feature = "use_io_uring")))]
+    pub unsafe fn get_write_buffer(&mut self) -> &mut BytesMut {
+        match &mut self.protocol {
+            Protocol::Http1(h) => {
+                h.response_buffer
+            }
+        }
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    pub unsafe fn get_write_buffer(&mut self)->  BytesMut{
-        match &mut self.protocol { Protocol::Http1(h) => {
-            h.response_buffer.unsafe_clone()
-        } }
+    pub unsafe fn get_write_buffer(&mut self) -> BytesMut {
+        match &mut self.protocol {
+            Protocol::Http1(h) => {
+                h.response_buffer.unsafe_clone()
+            }
+        }
     }
     #[inline(always)]
     /// getting the full body bytes from stream
@@ -312,39 +326,36 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// ```shell
     /// context.getter()
     /// ```
-    pub async fn get_body_full_bytes(&mut self)->Result<Option<&Vec<u8>>,WaterErrors<'_>>{
+    pub async fn get_body_full_bytes(&mut self) -> Result<Option<&Vec<u8>>, WaterErrors<'_>> {
         if self.body_bytes_holder.is_some() {
-            return Ok(self.body_bytes_holder.as_ref())
+            return Ok(self.body_bytes_holder.as_ref());
         }
 
         #[cfg(feature = "accept_transfer_chunked")]
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
             {
-                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
-                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
                 }
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
-                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |_chunk,data| {
+                        |_chunk, data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
-                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    if handling_chunk.is_err() { return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)); }
                     self.body_bytes_holder = Some(full_bytes);
-                    return Ok(self.body_bytes_holder.as_ref())
+                    return Ok(self.body_bytes_holder.as_ref());
                 }
-
-
             }
         }
 
         let mut getter = self.getter();
-
 
 
         let puller = getter.get_body_by_mechanism(
@@ -357,11 +368,11 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     if let Ok(()) = puller.on_chunk(
                         |c| {
                             bytes.extend_from_slice(c);
-                            return Ok(())
+                            return Ok(());
                         }
                     ).await {
                         self.body_bytes_holder = Some(bytes);
-                        return  Ok(self.body_bytes_holder.as_ref())
+                        return Ok(self.body_bytes_holder.as_ref());
                     }
                 }
             }
@@ -373,18 +384,19 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     }
                     self.body_bytes_holder = Some(body_bytes.to_vec());
 
-                    return  Ok(self.body_bytes_holder.as_ref())
+                    return Ok(self.body_bytes_holder.as_ref());
                 }
-                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
             }
-            ParsingBodyResults::None => {return  Ok(None)}
-            ParsingBodyResults::Err(_) => { return
-                Err(
-                    WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR)
-                )
+            ParsingBodyResults::None => { return Ok(None); }
+            ParsingBodyResults::Err(_) => {
+                return
+                    Err(
+                        WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR)
+                    );
             }
         }
-        return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
+        return Err(WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR));
     }
 
 
@@ -412,25 +424,23 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
             {
-                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
-                    return bad()
+                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
+                    return bad();
                 }
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
-                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |_chunk,data| {
+                        |_chunk, data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
-                    if handling_chunk.is_err() {return bad()}
+                    if handling_chunk.is_err() { return bad(); }
                     self.body_bytes_holder = Some(full_bytes);
-                    return Some(Ok(self.body_bytes_holder.as_ref().unwrap()))
+                    return Some(Ok(self.body_bytes_holder.as_ref().unwrap()));
                 }
-
-
             }
         }
         match &mut self.protocol {
@@ -475,7 +485,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
                     // Collect DATA frames until the client finishes the stream.
                     while let Some(chunk) = body.data().await {
-                        let Ok(chunk) = chunk else { return bad() };
+                        let Ok(chunk) = chunk else { return bad(); };
                         // Check the size before appending.
                         if data.len() + chunk.len() > max_body {
                             return bad();
@@ -516,7 +526,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///   Each call on an encoded body decodes it again.
     /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
     ///   decompression bombs.
-    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self) -> Result<Option<Cow<'_, [u8]>>, WaterErrors<'_>> {
         // owned logic, so nothing keeps `self` borrowed
         let logic = self.get_from_headers("Content-Encoding")
             .and_then(|c| ContentDecoder::detect(c.as_ref()));
@@ -537,13 +547,12 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
-
     /// Iterates over all request headers for the active HTTP protocol and invokes
     /// `fun` with each header's name (as `&str`) and raw value (as `&[u8]`).
     ///
     /// Note: Although the function is `async`, it currently performs no `.await`
     /// points, and `fun` is invoked synchronously for each header.
-    pub  fn headers_for_each(&self, mut fun: impl FnMut(&str, &[u8])) {
+    pub fn headers_for_each(&self, mut fun: impl FnMut(&str, &[u8])) {
         match &self.protocol {
             // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
             Protocol::Http1(h) => {
@@ -569,181 +578,49 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         }
     }
 
-    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
-    // With the `thread_shared_struct` feature, paste them into that impl block too.
 
-    /// Returns the status to answer with if the request is conflicting.
-    /// Single pass over the headers, no heap allocation.
-    fn detect_conflict(&self) -> Option<HttpStatusCode> {
-        // TODO: set from the request line if your parser exposes the HTTP version.
-        let http10 = false;
 
-        #[allow(unused_mut)]
-        let mut h2 = false;
-        #[allow(unused_mut)]
-        let mut authority: Option<&str> = None;
-        #[allow(unused_mut)]
-        let mut default_port: &[u8] = b":443";
-
-        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-        if let Protocol::Http2(c) = &self.protocol {
-            let uri = c.request_batch.0.uri();
-            h2 = true;
-            authority = uri.authority().map(|a| a.as_str());
-            if uri.scheme_str() == Some("http") {
-                default_port = b":80";
-            }
-        }
-
-        let mut bad: Option<HttpStatusCode> = None;
-        let mut length: Option<u64> = None;
-        let mut hosts = 0u32;
-        let mut has_te = false;
-        let mut chunked = false;
-
-        self.headers_for_each(|name, value| {
-            if bad.is_some() {
-                return;
-            }
-            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-            if name.is_empty()
-                || !name.bytes().all(token)
-                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
-            {
-                bad = Some(HttpStatusCode::BAD_REQUEST);
-                return;
-            }
-
-            let value = value.trim_ascii();
-            let is = |other: &str| name.eq_ignore_ascii_case(other);
-
-            if is("content-length") {
-                for item in value.split(|&b| b == b',') {
-                    let item = item.trim_ascii();
-                    let number = if item.iter().all(u8::is_ascii_digit) {
-                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
-                    } else {
-                        None
-                    };
-                    match number {
-                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
-                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
-                    }
-                }
-            } else if is("transfer-encoding") {
-                has_te = true;
-                for item in value.split(|&b| b == b',') {
-                    let item = item.trim_ascii();
-                    if item.is_empty() {
-                        continue;
-                    }
-                    if chunked {
-                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
-                        return;
-                    }
-                    if !item.eq_ignore_ascii_case(b"chunked") {
-                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
-                        return;
-                    }
-                    chunked = true;
-                }
-            } else if is("host") {
-                hosts += 1;
-                if hosts > 1 {
-                    bad = Some(HttpStatusCode::BAD_REQUEST);
-                } else if let Some(a) = authority {
-                    let a = a.as_bytes();
-                    let a = a.strip_suffix(default_port).unwrap_or(a);
-                    let host = value.strip_suffix(default_port).unwrap_or(value);
-                    if !host.eq_ignore_ascii_case(a) {
-                        bad = Some(HttpStatusCode::BAD_REQUEST);
-                    }
-                }
-            } else if is("expect") {
-                if !value.eq_ignore_ascii_case(b"100-continue") {
-                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
-                }
-            } else if h2
-                && (is("connection")
-                || is("keep-alive")
-                || is("proxy-connection")
-                || is("upgrade")
-                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
-            {
-                bad = Some(HttpStatusCode::BAD_REQUEST);
-            }
-        });
-
-        if bad.is_some() {
-            return bad;
-        }
-        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
-        let missing_host = !h2 && !http10 && hosts == 0;
-        if bad_framing || missing_host {
-            return Some(HttpStatusCode::BAD_REQUEST);
-        }
-        None
-    }
-
-    /// Detects a conflict and answers it. `Err` means a response was already sent.
-    pub async fn auto_solve_conflicts(&mut self) -> Result<(), ()> {
-        if let Some(status) = self.detect_conflict() {
-            self.send_status_code_as_final_response(status).await;
-            return Err(());
-        }
-        Ok(())
-    }
-
-    // Then call it at the very top of `serve_ef_inner`, before routing:
-    //
-    //     if self.solve_conflicts().await.is_err() {
-    //         return ServingRequestResults::Stop;
-    //     }
-    /// for getting the body parsed as [Deserialize] json struct
-    pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
+    pub async fn get_body_as_json<'b, V: Deserialize<'b>>(&mut self) -> Result<V, serde_json::Error> {
         let body = self.get_body_full_bytes().await;
         match body {
             Ok(Some(data)) => {
-
                 let res = serde_json::from_slice(
-                    unsafe  {
+                    unsafe {
                         (data.as_ref() as *const [u8]).as_ref().unwrap()
                     }
                 );
-                 res
+                res
             }
-            _ => {Err(serde_json::Error::custom("can not retrieve incoming body bytes"))}
+            _ => { Err(serde_json::Error::custom("can not retrieve incoming body bytes")) }
         }
     }
 
     #[inline(always)]
     /// getting body as multipart form data [FormDataAll]
-    pub async fn get_body_as_multipart(&mut self)->Result<FormDataAll,WaterErrors<'_>>{
+    pub async fn get_body_as_multipart(&mut self) -> Result<FormDataAll, WaterErrors<'_>> {
         let mut body = self.getter();
-        let  body = body.get_body_by_mechanism(
+        let body = body.get_body_by_mechanism(
             ParsingBodyMechanism::FormData
         ).await;
         match body {
-            Chunked(a)=>{
-                if let IBodyChunks::FormData( data) = a {
-
-                    if let Ok( data) = data.to_form_data_all().await {
-                        return  Ok(data)
+            Chunked(a) => {
+                if let IBodyChunks::FormData(data) = a {
+                    if let Ok(data) = data.to_form_data_all().await {
+                        return Ok(data);
                     }
                 }
             }
-            FullBody(f)=> {
+            FullBody(f) => {
                 if let IBody::MultiPartFormData(data) = f {
-                    return Ok(data)
+                    return Ok(data);
                 }
             }
             _ => {}
         };
 
-          Err(
+        Err(
             WaterErrors::Http(HttpStatusCode::BAD_REQUEST)
         )
-
     }
 
 
@@ -760,7 +637,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
         match body {
             Chunked(IBodyChunks::FormData(mut data)) => {
-                return data.on_field_detected(callback).await.map_err(|_| ())
+                return data.on_field_detected(callback).await.map_err(|_| ());
             }
             _ => {}
         }
@@ -772,60 +649,50 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     #[inline(always)]
     /// returning dynamic trait that would be for getting values from body using
     /// keys
-    pub async fn get_body_map(&mut self)-> Result<DynamicBodyMap,WaterErrors<'_>> {
+    pub async fn get_body_map(&mut self) -> Result<DynamicBodyMap, WaterErrors<'_>> {
         let mut getter = self.getter();
         match getter.get_body().await {
             Chunked(bo) => {
-
                 match bo {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data,_is_last|{
-                                fu.push(field,data);
+                            |field, data, _is_last| {
+                                fu.push(field, data);
                                 Ok(None)
                             }
-                        ).await .is_ok(){
-                            return Ok(DynamicBodyMap::FormField(fu))
+                        ).await.is_ok() {
+                            return Ok(DynamicBodyMap::FormField(fu));
                         }
                     }
 
-                    _ =>{}
+                    _ => {}
                 }
-
             }
-
-
 
             FullBody(full_body) => {
                 match full_body {
-
                     IBody::MultiPartFormData(data) => {
-                        return Ok(DynamicBodyMap::FormField(data))
+                        return Ok(DynamicBodyMap::FormField(data));
                     }
                     IBody::XWWWFormUrlEncoded(data) => {
                         return Ok(DynamicBodyMap::Xww(
                             HeapXWWWFormUrlEncoded::new(
                                 &data
                             )
-                        ))
+                        ));
                     }
                     _ => {}
                 }
             }
             _ => {}
         };
-        Err::<DynamicBodyMap,WaterErrors<'_>>(
+        Err::<DynamicBodyMap, WaterErrors<'_>>(
             WaterErrors::Http(
                 HttpStatusCode::BAD_REQUEST
             )
         )
     }
-
-
-
-
-
 
 
     #[cfg(feature = "enable_dynamic_body_cache")]
@@ -844,7 +711,6 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                         let mut fu = FormDataAll::new();
                         if multipart_form
                             .on_field_detected(|field, data, _is_last| {
-
                                 fu.push(field, data);
                                 Ok(None)
                             })
@@ -891,11 +757,11 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     #[inline(always)]
     /// this function return the original data on the request buffer on memory ,and
     /// it is very fast and memory safe function ,and it has zero allocation for data
-    pub fn get_from_headers_as_bytes(&self,key:&str)->Option<&[u8]>{
+    pub fn get_from_headers_as_bytes(&self, key: &str) -> Option<&[u8]> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                return  h2.get_from_headers(key)
+                return h2.get_from_headers(key);
             }
             Protocol::Http1(h1) => {
                 h1.request.headers().get_as_bytes(key)
@@ -906,9 +772,8 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
     #[cfg(feature = "use_only_http1")]
     #[inline]
-    pub fn get_from_headers_as_header_value(&self,key:&str)->Option<&HeaderValue<'a>>{
+    pub fn get_from_headers_as_header_value(&self, key: &str) -> Option<&HeaderValue<'a>> {
         match &self.protocol {
-
             Protocol::Http1(h1) => {
                 h1.request.headers().get(key)
             }
@@ -923,9 +788,9 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// please note that rust could allocate new memory for holding [Cow] when it`s converted
     /// from clean bytes
-    pub fn get_from_headers(&self,key:&str)->Option<Cow<'_,str>>{
+    pub fn get_from_headers(&self, key: &str) -> Option<Cow<'_, str>> {
         if let Some(data) = self.get_from_headers_as_bytes(key) {
-            return Some(String::from_utf8_lossy(data))
+            return Some(String::from_utf8_lossy(data));
         }
         None
     }
@@ -933,7 +798,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     #[inline(always)]
     /// getting content body length if request has body it will return [usize] as content length
     /// else it's returning [None]
-    pub fn content_length(&mut self) ->Option<&usize>{
+    pub fn content_length(&mut self) -> Option<&usize> {
         match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
@@ -952,76 +817,75 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     //     }
     // }
     /// getting sender for sending all types of data to client
-
-
     #[inline(always)]
-    pub fn sender(&mut self)->HttpSender<'_,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
-         match &mut self.protocol {
+    pub fn sender(&mut self) -> HttpSender<'_, 'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
+        match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                HttpSender::H2(Http2Sender::new(h2,&mut self.context_accessories))
+                HttpSender::H2(Http2Sender::new(h2, &mut self.context_accessories))
             }
             Protocol::Http1(h1) => {
-                HttpSender::H1( Http1Sender::new(h1,&mut self.context_accessories))
+                HttpSender::H1(Http1Sender::new(h1, &mut self.context_accessories))
             }
         }
     }
 
     #[inline]
-    pub fn set_headers_interceptor(&mut self,status:HeaderInterceptorApplyFor,interceptor:HeaderInterceptorFunction<HEADERS_COUNT,PATH_QUERY_COUNT>){
-        self.context_accessories.initial_interceptor = Some((status,interceptor));
+    pub fn set_headers_interceptor(&mut self, status: HeaderInterceptorApplyFor, interceptor: HeaderInterceptorFunction<HEADERS_COUNT, PATH_QUERY_COUNT>) {
+        self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
     #[inline(always)]
     /// for setting Date header in http response with the current timestamp efficiently
-    pub fn set_date_header(&mut self){
+    pub fn set_date_header(&mut self) {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         let date = httpdate::fmt_http_date(std::time::SystemTime::now());
-        sender.set_header_ef("Date",date);
+        sender.set_header_ef("Date", date);
     }
     #[inline(always)]
     /// for sending [`&str`] values to the client
-    pub async fn send_str(&mut self,value:&'static str)->Result<(),()>{
+    pub async fn send_str(&mut self, value: &'static str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         sender.send_str(value).await
     }
 
 
-
     #[inline(always)]
     /// for sending back status code as final response
-    pub async fn send_status_code_as_final_response(&mut self,status:HttpStatusCode){
+    pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
         let mut sender = self.sender();
         sender.send_status_code(status);
-        _=sender.send_data_as_final_response(ResponseData::Str("")).await;
+        if self.method_kind() == HttpMethod::Head {
+            sender.extend_write_buffer(b"\r\n");
+            return;
+        }
+        _ = sender.send_data_as_final_response(ResponseData::Str("")).await;
     }
 
     #[inline(always)]
     /// for sending html text
     /// this function is basically set the content type of http response to text/html
     /// to let the browsers or the client knows what is coming
-    pub async fn send_html_text(&mut self,value:&str)->Result<(),()>{
+    pub async fn send_html_text(&mut self, value: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
-        sender.set_header_ef("Content-Type","Text/html");
+        sender.set_header_ef("Content-Type", "Text/html");
         sender.send_data_as_final_response(ResponseData::Slice(value.as_bytes())).await
     }
     #[inline(always)]
     /// for sending json data
-    pub async fn send_json(&mut self,json:&impl Serialize)->serde_json::Result<()>{
+    pub async fn send_json(&mut self, json: &impl Serialize) -> serde_json::Result<()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         return sender.send_json(json).await;
     }
 
 
-
-
     #[inline(always)]
     /// for sending normal str data without static lifetime
-    pub async fn send_string_slice(&mut self,value:&str)->Result<(),()>{
+    pub async fn send_string_slice(&mut self, value: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         sender.send_data_as_final_response(
@@ -1031,25 +895,25 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     #[inline(always)]
-    pub async fn redirect_back(&mut self)->Result<(),()>{
+    pub async fn redirect_back(&mut self) -> Result<(), ()> {
         let path = self.path().to_string();
         return self.redirect(&path).await;
     }
 
     #[inline(always)]
     /// for returning redirect response to the client
-    pub async fn redirect(&mut self,url:&str)->Result<(),()>{
+    pub async fn redirect(&mut self, url: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::SEE_OTHER);
-        sender.set_header_ef("Location",url.as_bytes());
+        sender.set_header_ef("Location", url.as_bytes());
         sender.send_data_as_final_response(ResponseData::Slice(&[])).await
     }
     #[inline(always)]
     /// for returning redirect response to the client with specific status code
-    pub async fn redirect_with_status(&mut self,url:&str,status:HttpStatusCode)->Result<(),()>{
+    pub async fn redirect_with_status(&mut self, url: &str, status: HttpStatusCode) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(status);
-        sender.set_header_ef("Location",url.as_bytes());
+        sender.set_header_ef("Location", url.as_bytes());
         sender.send_data_as_final_response(ResponseData::Slice(&[])).await
     }
 
@@ -1060,14 +924,13 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     // }
 
 
-
     /// None: no usable range, send the whole file
     /// Some(Err): answer 416
     /// Some(Ok((start, end))): end is exclusive
     #[inline(always)]
     /// for sending files this function auto support for sending videos
-    pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
-        if !file.path.exists() { return SendingFileResults::FileNotFound}
+    pub async fn send_file(&mut self, mut file: FileRSender<'_>) -> SendingFileResults {
+        if !file.path.exists() { return SendingFileResults::FileNotFound; }
         // let range = self.get_from_headers("Range");
         // if let Some(range) = range {
         //     let mut range = range.split("=").last().unwrap_or("").split("-");
@@ -1106,14 +969,14 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 None => {}
             }
         }
-            let mut  sender = self.sender();
+        let mut sender = self.sender();
 
-            return sender.send_file(file).await;
+        return sender.send_file(file).await;
     }
 
     #[inline(always)]
     /// getting the path from incoming request
-    pub fn path(&self)->&str{
+    pub fn path(&self) -> &str {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 
@@ -1129,7 +992,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
     #[inline(always)]
     /// getting incoming request method
-    pub fn method(&self)->&str{
+    pub fn method(&self) -> &str {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
@@ -1146,10 +1009,10 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting from path generic injected parameters
     /// like <http://example.com/test/{id}>
     /// here id is a generic parameter
-    pub fn get_from_path_params(&'a self,key:&str)->Option<&'a String>{
-        let v = unsafe {&*self.path_params_map.get()};
+    pub fn get_from_path_params(&'a self, key: &str) -> Option<&'a String> {
+        let v = unsafe { &*self.path_params_map.get() };
         if let Some(p) = v {
-            return p.get(key)
+            return p.get(key);
         }
         None
     }
@@ -1159,12 +1022,12 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// like <http://example.com/test?id=1>
     /// here you can get id value using this method
-    pub  fn get_from_path_query(&self,key:&str)->Option<Cow<'_,str>>{
+    pub fn get_from_path_query(&self, key: &str) -> Option<Cow<'_, str>> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                if let Some(pq)  = h2.path_query.as_ref() {
-                    if let Some(v) = pq.get(key){
+                if let Some(pq) = h2.path_query.as_ref() {
+                    if let Some(v) = pq.get(key) {
                         return Some(Cow::from(v.to_string()));
                     }
                 }
@@ -1172,7 +1035,7 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
             Protocol::Http1(h1) => {
                 if let Some(q) = h1.request.get_from_path_query(key) {
-                    return Some(Cow::Borrowed(q))
+                    return Some(Cow::Borrowed(q));
                 }
                 None
             }
@@ -1183,9 +1046,8 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     #[inline(always)]
     pub(crate) async fn serve_ef(
         &mut self,
-        matcher:Matcher<H,HEADERS_COUNT,PATH_QUERY_COUNT>,
+        matcher: Matcher<H, HEADERS_COUNT, PATH_QUERY_COUNT>,
     ) -> ServingRequestResults {
-
         #[cfg(feature = "apply_serving_request_timeout")]
         {
             let timeout_secs = crate::server::get_server_config().max_request_timeout_in_seconds;
@@ -1206,25 +1068,40 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         self.serve_ef_inner(matcher).await
     }
 
+
+    #[inline(always)]
+    pub fn method_kind(&self) -> HttpMethod {
+        match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => {
+                HttpMethod::from_bytes(h2.request_batch.0.method().as_str().as_bytes())
+            }
+            // already worked out by the parser
+            Protocol::Http1(h1) => h1.request.method_kind(),
+        }
+    }
+
     #[inline(always)]
     async fn serve_ef_inner(
         &mut self,
-        matcher:Matcher<H,HEADERS_COUNT,PATH_QUERY_COUNT>,
+        matcher: Matcher<H, HEADERS_COUNT, PATH_QUERY_COUNT>,
     ) -> ServingRequestResults {
-        let incoming_method = self.method();
-        if !matches!(self.method(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH") {
+        if matches!(
+       self.method_kind(),
+       HttpMethod::Other | HttpMethod::Connect | HttpMethod::Trace
+        ) {
             self.send_status_code_as_final_response(HttpStatusCode::NOT_IMPLEMENTED).await;
             return ServingRequestResults::Done;
         }
 
+        let incoming_method = self.method();
         let path = self.path();
         let r = matcher.match_path(incoming_method, path);
 
 
-        if let Some((holder,ref param)) = r {
-
+        if let Some((holder, ref param)) = r {
             if let Some(p) = param {
-                let path_params_cell = unsafe{&mut *self.path_params_map.get()};
+                let path_params_cell = unsafe { &mut *self.path_params_map.get() };
                 *path_params_cell = Some(p.clone()).into();
             }
 
@@ -1233,11 +1110,11 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             let middlewares_len = holder.father_middlewares.len();
             let handler = holder.func;
             #[cfg(feature = "lazy_response")]
-            let interceptors_ptr = holder.father_interceptors.as_ptr();
+                let interceptors_ptr = holder.father_interceptors.as_ptr();
             #[cfg(feature = "lazy_response")]
-            let interceptors_len = holder.father_interceptors.len();
+                let interceptors_len = holder.father_interceptors.len();
             #[cfg(feature = "lazy_response")]
-            let apply_interceptors = holder.controller.apply_parents_interceptors;
+                let apply_interceptors = holder.controller.apply_parents_interceptors;
             // Drop the borrow by ending the scope
             drop(r); // Explicitly drop to end borrow
 
@@ -1274,15 +1151,14 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 if let Some(response) = self.lazy_response.take() {
                     let mut sender = self.sender();
                     sender.send_status_code(response.http_status_code.clone());
-                    _=(&response.headers).iter().for_each(|(k,v)|{
-                        sender.set_header(k,v);
+                    _ = (&response.headers).iter().for_each(|(k, v)| {
+                        sender.set_header(k, v);
                     });
                     if sender.send_data_as_final_response(
                         ResponseData::Slice(&response.response_data)
                     ).await.is_err() {
-                        return  ServingRequestResults::Stop
+                        return ServingRequestResults::Stop;
                     }
-
                 }
             }
             return ServingRequestResults::Done;
@@ -1290,97 +1166,103 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
         #[cfg(feature = "debugging")]
         {
-            println!("Not Found incoming path {:?}",path);
+            println!("Not Found incoming path {:?}", path);
         }
         self.send_status_code_as_final_response(HttpStatusCode::NOT_FOUND).await;
 
         ServingRequestResults::Done
     }
-
-
 }
 
 
 #[cfg(feature = "thread_shared_struct")]
-impl <'a,
+impl<'a,
     #[cfg(feature = "use_tokio_send")]
-    H:Send + 'static,
+    H: Send + 'static,
     #[cfg(not(feature = "use_tokio_send"))]
     H,
     #[cfg(not(feature = "use_tokio_send"))]
-    SHARED:Clone,
+    SHARED: Clone,
     #[cfg(feature = "use_tokio_send")]
-    SHARED:Clone + Send + 'static,
-    const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize>
-HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
-
+    SHARED: Clone + Send + 'static,
+    const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize>
+HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
     /// for getting connected socket Address
     /// # return `&SocketAddr`
-    pub fn get_peer_socket(&self)->&SocketAddr {
+    pub fn get_peer_socket(&self) -> &SocketAddr {
         self.peer
     }
 
     #[cfg(feature = "lazy_response")]
-    pub fn set_lazy_response(&mut self,lazy_response: LazyResponse){
+    pub fn set_lazy_response(&mut self, lazy_response: LazyResponse) {
         self.lazy_response = Some(lazy_response);
     }
 
     #[cfg(feature = "lazy_response")]
-    pub (crate) fn new(
-        protocol: Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-        socket:&'a SocketAddr
-    )->
-        HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>
+    pub(crate) fn new(
+        protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+        socket: &'a SocketAddr,
+    ) ->
+        HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT>
     {
         HttpContext {
-            holder:None,protocol,peer:socket,
-            path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
-            thread_shared_struct:None,
-            lazy_response:None,
-            context_accessories:ContextAccessories::default()
+            holder: None,
+            protocol,
+            peer: socket,
+            path_params_map: UnsafeCell::new(None),
+            body_bytes_holder: None,
+            thread_shared_struct: None,
+            lazy_response: None,
+            context_accessories: ContextAccessories::default(),
         }
     }
     #[cfg(not(feature = "lazy_response"))]
-    pub (crate) fn new(
-        protocol: Protocol<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-        socket:&'a SocketAddr
-    )->
-        HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>
+    pub(crate) fn new(
+        protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+        socket: &'a SocketAddr,
+    ) ->
+        HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT>
     {
         HttpContext {
-            holder:None,protocol,peer:socket,
-            path_params_map:UnsafeCell::new(None),body_bytes_holder:None,
-            thread_shared_struct:None,
-            context_accessories:ContextAccessories::default()
-
+            holder: None,
+            protocol,
+            peer: socket,
+            path_params_map: UnsafeCell::new(None),
+            body_bytes_holder: None,
+            thread_shared_struct: None,
+            context_accessories: ContextAccessories::default(),
         }
     }
 
 
     /// returning getter struct for getting info from incoming request very easley and
     /// for making a less ram usage for better performance
-    pub fn getter<'f>(&'f mut self)->HttpGetter<'f,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
+    pub fn getter<'f>(&'f mut self) -> HttpGetter<'f, 'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-            Protocol::Http2(h2) => {HttpGetter::H2(h2.getter())}
-            Protocol::Http1(h1) => {HttpGetter::H1(h1.getter())}
+            Protocol::Http2(h2) => { HttpGetter::H2(h2.getter()) }
+            Protocol::Http1(h1) => { HttpGetter::H1(h1.getter()) }
         }
     }
 
 
-    #[cfg(all(feature = "use_only_http1",not(feature = "use_io_uring")))]
-    pub unsafe fn get_write_buffer(&mut self)-> &mut BytesMut{
-        match &mut self.protocol { Protocol::Http1(h) => {
-            h.response_buffer
-        } }
+    #[cfg(all(feature = "use_only_http1", not(feature = "use_io_uring")))]
+    pub unsafe fn get_write_buffer(&mut self) -> &mut BytesMut {
+        match &mut self.protocol {
+            Protocol::Http1(h) => {
+                h.response_buffer
+            }
+        }
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    pub unsafe fn get_write_buffer(&mut self)->  BytesMut{
-        match &mut self.protocol { Protocol::Http1(h) => {
-            h.response_buffer.unsafe_clone()
-        } }
+    pub unsafe fn get_write_buffer(&mut self) -> BytesMut {
+        match &mut self.protocol {
+            Protocol::Http1(h) => {
+                h.response_buffer.unsafe_clone()
+            }
+        }
     }
 
 
@@ -1399,39 +1281,36 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// ```shell
     /// context.getter()
     /// ```
-    pub async fn get_body_full_bytes(&mut self)->Result<Option<&Vec<u8>>,WaterErrors<'_>>{
+    pub async fn get_body_full_bytes(&mut self) -> Result<Option<&Vec<u8>>, WaterErrors<'_>> {
         if self.body_bytes_holder.is_some() {
-            return Ok(self.body_bytes_holder.as_ref())
+            return Ok(self.body_bytes_holder.as_ref());
         }
 
         #[cfg(feature = "accept_transfer_chunked")]
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
             {
-                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
-                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
+                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
                 }
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
-                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |_chunk,data| {
+                        |_chunk, data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
-                    if handling_chunk.is_err() {return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))}
+                    if handling_chunk.is_err() { return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)); }
                     self.body_bytes_holder = Some(full_bytes);
-                    return Ok(self.body_bytes_holder.as_ref())
+                    return Ok(self.body_bytes_holder.as_ref());
                 }
-
-
             }
         }
 
         let mut getter = self.getter();
-
 
 
         let puller = getter.get_body_by_mechanism(
@@ -1444,11 +1323,11 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     if let Ok(()) = puller.on_chunk(
                         |c| {
                             bytes.extend_from_slice(c);
-                            return Ok(())
+                            return Ok(());
                         }
                     ).await {
                         self.body_bytes_holder = Some(bytes);
-                        return  Ok(self.body_bytes_holder.as_ref())
+                        return Ok(self.body_bytes_holder.as_ref());
                     }
                 }
             }
@@ -1460,21 +1339,20 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                     }
                     self.body_bytes_holder = Some(body_bytes.to_vec());
 
-                    return  Ok(self.body_bytes_holder.as_ref())
+                    return Ok(self.body_bytes_holder.as_ref());
                 }
-                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))
+                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
             }
-            ParsingBodyResults::None => {return  Ok(None)}
-            ParsingBodyResults::Err(_) => { return
-                Err(
-                    WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR)
-                )
+            ParsingBodyResults::None => { return Ok(None); }
+            ParsingBodyResults::Err(_) => {
+                return
+                    Err(
+                        WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR)
+                    );
             }
         }
-        return Err( WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR))
+        return Err(WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR));
     }
-
-
 
 
     /// Returns the full request body, reading any missing part from the connection.
@@ -1501,25 +1379,23 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
             {
-                if ! contains_ignore_ascii_case(encoding.as_ref(),"chunked") {
-                    return bad()
+                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
+                    return bad();
                 }
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
-                    =  getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
+                    = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
-                        |_chunk,data| {
+                        |_chunk, data| {
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
-                    if handling_chunk.is_err() {return bad()}
+                    if handling_chunk.is_err() { return bad(); }
                     self.body_bytes_holder = Some(full_bytes);
-                    return Some(Ok(self.body_bytes_holder.as_ref().unwrap()))
+                    return Some(Ok(self.body_bytes_holder.as_ref().unwrap()));
                 }
-
-
             }
         }
         match &mut self.protocol {
@@ -1564,7 +1440,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
                     // Collect DATA frames until the client finishes the stream.
                     while let Some(chunk) = body.data().await {
-                        let Ok(chunk) = chunk else { return bad() };
+                        let Ok(chunk) = chunk else { return bad(); };
                         // Check the size before appending.
                         if data.len() + chunk.len() > max_body {
                             return bad();
@@ -1606,7 +1482,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///   Each call on an encoded body decodes it again.
     /// - Decoding is capped by the [`ContentDecoder`] max size, which protects against
     ///   decompression bombs.
-    pub async fn get_body_full_bytes_encoded_or_original(&mut self)->Result<Option<Cow<'_, [u8]>>,WaterErrors<'_>>{
+    pub async fn get_body_full_bytes_encoded_or_original(&mut self) -> Result<Option<Cow<'_, [u8]>>, WaterErrors<'_>> {
         // owned logic, so nothing keeps `self` borrowed
         let logic = self.get_from_headers("Content-Encoding")
             .and_then(|c| ContentDecoder::detect(c.as_ref()));
@@ -1629,18 +1505,18 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting body as multipart but in efficient way with zero allocation
     pub async fn get_body_as_multipart_ef(&mut self,
                                           callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
-    )->Result<(),()>{
+    ) -> Result<(), ()> {
         let mut getter = self.getter();
         let body = getter.get_body_by_mechanism(
             ParsingBodyMechanism::FormData
-        ).await ;
+        ).await;
 
         match body {
             Chunked(IBodyChunks::FormData(mut data)) => {
                 data.on_field_detected(callback).await
-                    .map_err(|_|())?;
+                    .map_err(|_| ())?;
             }
-            _=>{}
+            _ => {}
         }
         Err(())
     }
@@ -1651,7 +1527,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// Note: Although the function is `async`, it currently performs no `.await`
     /// points, and `fun` is invoked synchronously for each header.
-    pub  fn headers_for_each(&self,mut fun: impl FnMut(&str, &[u8])) {
+    pub fn headers_for_each(&self, mut fun: impl FnMut(&str, &[u8])) {
         match &self.protocol {
             // HTTP/1.x: read parsed header lines and pass each key/value pair to `fun`.
             Protocol::Http1(h) => {
@@ -1678,238 +1554,101 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
-    // Paste both methods inside `impl HttpContext`, replacing the empty `solve_conflicts`.
-    // With the `thread_shared_struct` feature, paste them into that impl block too.
-
-    /// Returns the status to answer with if the request is conflicting.
-    /// Single pass over the headers, no heap allocation.
-    fn detect_conflict(&self) -> Option<HttpStatusCode> {
-        // TODO: set from the request line if your parser exposes the HTTP version.
-        let http10 = false;
-
-        #[allow(unused_mut)]
-        let mut h2 = false;
-        #[allow(unused_mut)]
-        let mut authority: Option<&str> = None;
-        #[allow(unused_mut)]
-        let mut default_port: &[u8] = b":443";
-
-        #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-        if let Protocol::Http2(c) = &self.protocol {
-            let uri = c.request_batch.0.uri();
-            h2 = true;
-            authority = uri.authority().map(|a| a.as_str());
-            if uri.scheme_str() == Some("http") {
-                default_port = b":80";
-            }
-        }
-
-        let mut bad: Option<HttpStatusCode> = None;
-        let mut length: Option<u64> = None;
-        let mut hosts = 0u32;
-        let mut has_te = false;
-        let mut chunked = false;
-
-        self.headers_for_each(|name, value| {
-            if bad.is_some() {
-                return;
-            }
-            let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-            if name.is_empty()
-                || !name.bytes().all(token)
-                || value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
-            {
-                bad = Some(HttpStatusCode::BAD_REQUEST);
-                return;
-            }
-
-            let value = value.trim_ascii();
-            let is = |other: &str| name.eq_ignore_ascii_case(other);
-
-            if is("content-length") {
-                for item in value.split(|&b| b == b',') {
-                    let item = item.trim_ascii();
-                    let number = if item.iter().all(u8::is_ascii_digit) {
-                        std::str::from_utf8(item).ok().and_then(|s| s.parse::<u64>().ok())
-                    } else {
-                        None
-                    };
-                    match number {
-                        Some(n) if length.map_or(true, |old| old == n) => length = Some(n),
-                        _ => bad = Some(HttpStatusCode::BAD_REQUEST),
-                    }
-                }
-            } else if is("transfer-encoding") {
-                has_te = true;
-                for item in value.split(|&b| b == b',') {
-                    let item = item.trim_ascii();
-                    if item.is_empty() {
-                        continue;
-                    }
-                    if chunked {
-                        bad = Some(HttpStatusCode::BAD_REQUEST); // chunked must be last
-                        return;
-                    }
-                    if !item.eq_ignore_ascii_case(b"chunked") {
-                        bad = Some(HttpStatusCode::NOT_IMPLEMENTED);
-                        return;
-                    }
-                    chunked = true;
-                }
-            } else if is("host") {
-                hosts += 1;
-                if hosts > 1 {
-                    bad = Some(HttpStatusCode::BAD_REQUEST);
-                } else if let Some(a) = authority {
-                    let a = a.as_bytes();
-                    let a = a.strip_suffix(default_port).unwrap_or(a);
-                    let host = value.strip_suffix(default_port).unwrap_or(value);
-                    if !host.eq_ignore_ascii_case(a) {
-                        bad = Some(HttpStatusCode::BAD_REQUEST);
-                    }
-                }
-            } else if is("expect") {
-                if !value.eq_ignore_ascii_case(b"100-continue") {
-                    bad = Some(HttpStatusCode::EXPECTATION_FAILED);
-                }
-            } else if h2
-                && (is("connection")
-                || is("keep-alive")
-                || is("proxy-connection")
-                || is("upgrade")
-                || (is("te") && !value.eq_ignore_ascii_case(b"trailers")))
-            {
-                bad = Some(HttpStatusCode::BAD_REQUEST);
-            }
-        });
-
-        if bad.is_some() {
-            return bad;
-        }
-        let bad_framing = has_te && (h2 || http10 || !chunked || length.is_some());
-        let missing_host = !h2 && !http10 && hosts == 0;
-        if bad_framing || missing_host {
-            return Some(HttpStatusCode::BAD_REQUEST);
-        }
-        None
-    }
-
-    /// Detects a conflict and answers it. `Err` means a response was already sent.
-    pub async fn solve_conflicts(&mut self) -> Result<(), ()> {
-        if let Some(status) = self.detect_conflict() {
-            self.send_status_code_as_final_response(status).await;
-            return Err(());
-        }
-        Ok(())
-    }
-
-
 
 
     /// for getting the body parsed as [Deserialize] json struct
-    pub async fn get_body_as_json<'b,V:Deserialize<'b>>(&mut self)->Result<V,serde_json::Error>{
+    pub async fn get_body_as_json<'b, V: Deserialize<'b>>(&mut self) -> Result<V, serde_json::Error> {
         let body = self.get_body_full_bytes().await;
         match body {
             Ok(Some(data)) => {
-
                 let res = serde_json::from_slice(
-                    unsafe  {
+                    unsafe {
                         (data.as_ref() as *const [u8]).as_ref().unwrap()
                     }
                 );
-                return res
+                return res;
             }
-            _ => {Err(serde_json::Error::custom("can not retrieve incoming body bytes"))}
+            _ => { Err(serde_json::Error::custom("can not retrieve incoming body bytes")) }
         }
     }
 
 
     /// getting body as multipart form data [FormDataAll]
-    pub async fn get_body_as_multipart(&mut self)->Result<FormDataAll,WaterErrors<'_>>{
+    pub async fn get_body_as_multipart(&mut self) -> Result<FormDataAll, WaterErrors<'_>> {
         let mut body = self.getter();
-        let  body = body.get_body_by_mechanism(
+        let body = body.get_body_by_mechanism(
             ParsingBodyMechanism::FormData
         ).await;
         match body {
-            Chunked(a)=>{
-                if let IBodyChunks::FormData( data) = a {
-
-                    if let Ok( data) = data.to_form_data_all().await {
-                        return  Ok(data)
+            Chunked(a) => {
+                if let IBodyChunks::FormData(data) = a {
+                    if let Ok(data) = data.to_form_data_all().await {
+                        return Ok(data);
                     }
                 }
             }
-            FullBody(f)=> {
+            FullBody(f) => {
                 if let IBody::MultiPartFormData(data) = f {
-                    return Ok(data)
+                    return Ok(data);
                 }
             }
             _ => {}
         };
 
-        return  Err(
+        return Err(
             WaterErrors::Http(HttpStatusCode::BAD_REQUEST)
-        )
-
+        );
     }
-
-
 
 
     #[cfg(not(feature = "enable_dynamic_body_cache"))]
     #[inline(always)]
     /// returning dynamic trait that would be for getting values from body using
     /// keys
-    pub async fn get_body_map(&mut self)-> Result<DynamicBodyMap,WaterErrors<'_>> {
+    pub async fn get_body_map(&mut self) -> Result<DynamicBodyMap, WaterErrors<'_>> {
         let mut getter = self.getter();
         match getter.get_body().await {
             Chunked(bo) => {
-
                 match bo {
                     IBodyChunks::FormData(mut multipart_form) => {
                         let mut fu = FormDataAll::new();
                         if multipart_form.on_field_detected(
-                            |field,data,_is_last|{
-                                fu.push(field,data);
+                            |field, data, _is_last| {
+                                fu.push(field, data);
                                 Ok(None)
                             }
-                        ).await .is_ok(){
-                            return Ok(DynamicBodyMap::FormField(fu))
+                        ).await.is_ok() {
+                            return Ok(DynamicBodyMap::FormField(fu));
                         }
                     }
 
-                    _ =>{}
+                    _ => {}
                 }
-
             }
-
-
 
             FullBody(full_body) => {
                 match full_body {
-
                     IBody::MultiPartFormData(data) => {
-                        return Ok(DynamicBodyMap::FormField(data))
+                        return Ok(DynamicBodyMap::FormField(data));
                     }
                     IBody::XWWWFormUrlEncoded(data) => {
                         return Ok(DynamicBodyMap::Xww(
                             HeapXWWWFormUrlEncoded::new(
                                 &data
                             )
-                        ))
+                        ));
                     }
                     _ => {}
                 }
             }
             _ => {}
         };
-        Err::<DynamicBodyMap,WaterErrors<'_>>(
+        Err::<DynamicBodyMap, WaterErrors<'_>>(
             WaterErrors::Http(
                 HttpStatusCode::BAD_REQUEST
             )
         )
     }
-
 
 
     #[cfg(feature = "enable_dynamic_body_cache")]
@@ -1976,11 +1715,11 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
     /// this function return the original data on the request buffer on memory ,and
     /// it is very fast and memory safe function ,and it has zero allocation for data
-    pub fn get_from_headers_as_bytes(&self,key:&str)->Option<&[u8]>{
+    pub fn get_from_headers_as_bytes(&self, key: &str) -> Option<&[u8]> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                return  h2.get_from_headers(key)
+                return h2.get_from_headers(key);
             }
             Protocol::Http1(h1) => {
                 h1.request.headers().get_as_bytes(key)
@@ -1989,12 +1728,10 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
-
     #[cfg(feature = "use_only_http1")]
     #[inline]
-    pub fn get_from_headers_as_header_value(&self,key:&str)->Option<&HeaderValue<'a>>{
+    pub fn get_from_headers_as_header_value(&self, key: &str) -> Option<&HeaderValue<'a>> {
         match &self.protocol {
-
             Protocol::Http1(h1) => {
                 h1.request.headers().get(key)
             }
@@ -2008,9 +1745,9 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// please note that rust could allocate new memory for holding [Cow] when it`s converted
     /// from clean bytes
-    pub fn get_from_headers(&self,key:&str)->Option<Cow<'_,str>>{
+    pub fn get_from_headers(&self, key: &str) -> Option<Cow<'_, str>> {
         if let Some(data) = self.get_from_headers_as_bytes(key) {
-            return Some(String::from_utf8_lossy(data))
+            return Some(String::from_utf8_lossy(data));
         }
         None
     }
@@ -2018,7 +1755,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
     /// getting content body length if request has body it will return [usize] as content length
     /// else it's returning [None]
-    pub fn content_length(&mut self) ->Option<&usize>{
+    pub fn content_length(&mut self) -> Option<&usize> {
         match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
@@ -2037,28 +1774,28 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     //     }
     // }
     /// getting sender for sending all types of data to client
-    pub fn sender(&mut self)->HttpSender<'_,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
+    pub fn sender(&mut self) -> HttpSender<'_, 'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         return match &mut self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                HttpSender::H2(Http2Sender::new(h2,&mut self.context_accessories))
+                HttpSender::H2(Http2Sender::new(h2, &mut self.context_accessories))
             }
             Protocol::Http1(h1) => {
-                HttpSender::H1( Http1Sender::new(h1,&mut self.context_accessories))
+                HttpSender::H1(Http1Sender::new(h1, &mut self.context_accessories))
             }
-        }
+        };
     }
 
     #[inline]
-    pub fn set_headers_interceptor(&mut self,status:HeaderInterceptorApplyFor,interceptor:HeaderInterceptorFunction<HEADERS_COUNT,PATH_QUERY_COUNT>){
-        self.context_accessories.initial_interceptor = Some((status,interceptor));
+    pub fn set_headers_interceptor(&mut self, status: HeaderInterceptorApplyFor, interceptor: HeaderInterceptorFunction<HEADERS_COUNT, PATH_QUERY_COUNT>) {
+        self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
     /// for setting Date header in http response with the current timestamp efficiently
-    pub fn set_date_header(&mut self){
+    pub fn set_date_header(&mut self) {
         let mut sender = self.sender();
         let date = httpdate::fmt_http_date(std::time::SystemTime::now());
-        sender.set_header_ef("Date",date);
+        sender.set_header_ef("Date", date);
     }
 
     // pub(crate)  fn h1_response_buffer(&mut self,)->Result<&mut BytesMut,()>{
@@ -2080,32 +1817,38 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     // }
 
     /// for sending [`&str`] values to the client
-    pub async fn send_str(&mut self,value:&'static str)->Result<(),()>{
+    pub async fn send_str(&mut self, value: &'static str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         sender.send_str(value).await
     }
 
     /// for sending back status code as final response
-    pub async fn send_status_code_as_final_response(&mut self,status:HttpStatusCode){
+    #[inline(always)]
+    /// for sending back status code as final response
+    pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
         let mut sender = self.sender();
         sender.send_status_code(status);
-        _=sender.send_data_as_final_response(ResponseData::Str("")).await;
+        if self.method_kind() == HttpMethod::Head {
+            sender.extend_write_buffer(b"\r\n");
+            return;
+        }
+        _ = sender.send_data_as_final_response(ResponseData::Str("")).await;
     }
 
 
     /// for sending html text
     /// this function is basically set the content type of http response to text/html
     /// to let the browsers or the client knows what is coming
-    pub async fn send_html_text(&mut self,value:&str)->Result<(),()>{
+    pub async fn send_html_text(&mut self, value: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
-        sender.set_header("Content-Type","Text/html");
+        sender.set_header("Content-Type", "Text/html");
         sender.send_data_as_final_response(ResponseData::Slice(value.as_bytes())).await
     }
 
     /// for sending json data
-    pub async fn send_json(&mut self,json:&impl Serialize)->serde_json::Result<()>{
+    pub async fn send_json(&mut self, json: &impl Serialize) -> serde_json::Result<()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         return sender.send_json(json).await;
@@ -2113,7 +1856,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     /// for sending normal str data without static lifetime
-    pub async fn send_string_slice(&mut self,value:&str)->Result<(),()>{
+    pub async fn send_string_slice(&mut self, value: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::OK);
         sender.send_data_as_final_response(
@@ -2122,35 +1865,34 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     }
 
 
-
     #[inline(always)]
-    pub async fn redirect_back(&mut self)->Result<(),()>{
+    pub async fn redirect_back(&mut self) -> Result<(), ()> {
         let path = self.path().to_string();
         return self.redirect(&path).await;
     }
 
     /// for returning redirect response to the client
-    pub async fn redirect(&mut self,url:&str)->Result<(),()>{
+    pub async fn redirect(&mut self, url: &str) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(HttpStatusCode::SEE_OTHER);
-        sender.set_header("Location",url);
+        sender.set_header("Location", url);
         sender.send_data_as_final_response(ResponseData::Slice(&[])).await
     }
 
     #[inline(always)]
     /// for returning redirect response to the client with specific status code
-    pub async fn redirect_with_status(&mut self,url:&str,status:HttpStatusCode)->Result<(),()>{
+    pub async fn redirect_with_status(&mut self, url: &str, status: HttpStatusCode) -> Result<(), ()> {
         let mut sender = self.sender();
         sender.send_status_code(status);
-        sender.set_header_ef("Location",url.as_bytes());
+        sender.set_header_ef("Location", url.as_bytes());
         sender.send_data_as_final_response(ResponseData::Slice(&[])).await
     }
 
 
     /// for sending files
     /// this function auto support for sending videos
-    pub async fn send_file(&mut self,mut file:FileRSender<'_>)->SendingFileResults{
-        if !file.path.exists() { return SendingFileResults::FileNotFound}
+    pub async fn send_file(&mut self, mut file: FileRSender<'_>) -> SendingFileResults {
+        if !file.path.exists() { return SendingFileResults::FileNotFound; }
         // let range = self.get_from_headers("Range");
         // if let Some(range) = range {
         //     let mut range = range.split("=").last().unwrap_or("").split("-");
@@ -2189,14 +1931,14 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 None => {}
             }
         }
-        let mut  sender = self.sender();
+        let mut sender = self.sender();
 
         return sender.send_file(file).await;
     }
 
 
     /// getting the path from incoming request
-    pub fn path(&self)->&str{
+    pub fn path(&self) -> &str {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
@@ -2211,7 +1953,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
 
     /// getting incoming request method
-    pub fn method(&self)->&str{
+    pub fn method(&self) -> &str {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
@@ -2228,10 +1970,10 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     /// getting from path generic injected parameters
     /// like <http://example.com/test/{id}>
     /// here id is a generic parameter
-    pub fn get_from_path_params(&'a self,key:&str)->Option<&'a String>{
-        let v = unsafe {&*self.path_params_map.get()};
+    pub fn get_from_path_params(&'a self, key: &str) -> Option<&'a String> {
+        let v = unsafe { &*self.path_params_map.get() };
         if let Some(p) = v {
-            return p.get(key)
+            return p.get(key);
         }
         None
     }
@@ -2241,12 +1983,12 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     ///
     /// like <http://example.com/test?id=1>
     /// here you can get id value using this method
-    pub  fn get_from_path_query(&self,key:&str)->Option<Cow<'_,str>>{
+    pub fn get_from_path_query(&self, key: &str) -> Option<Cow<'_, str>> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
             Protocol::Http2(h2) => {
-                if let Some(pq)  = h2.path_query.as_ref() {
-                    if let Some(v) = pq.get(key){
+                if let Some(pq) = h2.path_query.as_ref() {
+                    if let Some(v) = pq.get(key) {
                         return Some(Cow::from(v.to_string()));
                     }
                 }
@@ -2254,7 +1996,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             }
             Protocol::Http1(h1) => {
                 if let Some(q) = h1.request.get_from_path_query(key) {
-                    return Some(Cow::Borrowed(q))
+                    return Some(Cow::Borrowed(q));
                 }
                 None
             }
@@ -2264,7 +2006,7 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
     #[inline(always)]
     pub(crate) async fn serve_ef(
         &mut self,
-        matcher:Matcher<H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>,
+        matcher: Matcher<H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT>,
     ) -> ServingRequestResults
     {
         #[cfg(feature = "apply_serving_request_timeout")]
@@ -2287,23 +2029,38 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         self.serve_ef_inner(matcher).await
     }
 
+
+    #[inline(always)]
+    pub fn method_kind(&self) -> HttpMethod {
+        match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => {
+                HttpMethod::from_bytes(h2.request_batch.0.method().as_str().as_bytes())
+            }
+            // already worked out by the parser
+            Protocol::Http1(h1) => h1.request.method_kind(),
+        }
+    }
+
     #[inline(always)]
     async fn serve_ef_inner(
         &mut self,
-        matcher:Matcher<H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>,
+        matcher: Matcher<H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT>,
     ) -> ServingRequestResults
     {
-        let incoming_method = self.method();
-        if !matches!(self.method(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH") {
+        if matches!(
+       self.method_kind(),
+       HttpMethod::Other | HttpMethod::Connect | HttpMethod::Trace
+        ) {
             self.send_status_code_as_final_response(HttpStatusCode::NOT_IMPLEMENTED).await;
             return ServingRequestResults::Done;
         }
-
+        let incoming_method = self.method();
         let path = self.path();
         let r = matcher.match_path(incoming_method, path);
-        if let Some((holder,ref param)) = r {
+        if let Some((holder, ref param)) = r {
             if let Some(p) = param {
-                let path_params_cell = unsafe{&mut *self.path_params_map.get()};
+                let path_params_cell = unsafe { &mut *self.path_params_map.get() };
                 *path_params_cell = Some(p.clone()).into();
             }
 
@@ -2312,11 +2069,11 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
             let middlewares_len = holder.father_middlewares.len();
             let handler = holder.func;
             #[cfg(feature = "lazy_response")]
-            let interceptors_ptr = holder.father_interceptors.as_ptr();
+                let interceptors_ptr = holder.father_interceptors.as_ptr();
             #[cfg(feature = "lazy_response")]
-            let interceptors_len = holder.father_interceptors.len();
+                let interceptors_len = holder.father_interceptors.len();
             #[cfg(feature = "lazy_response")]
-             let apply_interceptors = holder.controller.apply_parents_interceptors;
+                let apply_interceptors = holder.controller.apply_parents_interceptors;
             // Drop the borrow by ending the scope
             drop(r); // Explicitly drop to end borrow
             // Now reconstruct the slice from raw pointer
@@ -2351,15 +2108,14 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
                 if let Some(response) = self.lazy_response.take() {
                     let mut sender = self.sender();
                     sender.send_status_code(response.http_status_code.clone());
-                    _=(&response.headers).iter().for_each(|(k,v)|{
-                        sender.set_header(k,v);
+                    _ = (&response.headers).iter().for_each(|(k, v)| {
+                        sender.set_header(k, v);
                     });
                     if sender.send_data_as_final_response(
                         ResponseData::Slice(&response.response_data)
                     ).await.is_err() {
-                        return  ServingRequestResults::Stop
+                        return ServingRequestResults::Stop;
                     }
-
                 }
             }
             return ServingRequestResults::Done;
@@ -2372,34 +2128,24 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
 
         ServingRequestResults::Done
     }
-
-
-
-
-
-
 }
 
 
-
-
-pub (crate)enum HttpStream {
-    #[cfg(all(all(feature = "support_tls",not(feature="use_io_uring"))))]
+pub(crate) enum HttpStream {
+    #[cfg(all(all(feature = "support_tls", not(feature = "use_io_uring"))))]
     AsyncSecure(tokio_rustls::server::TlsStream<TcpStream>),
     Async(TcpStream),
 }
 
 impl HttpStream {
-
     #[cfg(not(feature = "use_io_uring"))]
     pub fn poll_read<'a>(
         &'a mut self,
-        reading_buffer: &'a mut BytesMut
+        reading_buffer: &'a mut BytesMut,
     ) -> PollFn<impl FnMut(&mut Context<'_>) -> Poll<Result<usize, ()>> + 'a> {
         std::future::poll_fn(move |cx| {
-
             match self {
-                #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+                #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
                 HttpStream::AsyncSecure(s) => {
                     let stream = Pin::new(s);
                     let mut buf = ReadBuf::new(reading_buffer.chunk_mut());
@@ -2460,9 +2206,9 @@ impl HttpStream {
 
     #[cfg(not(feature = "use_io_uring"))]
     #[inline(always)]
-    pub async fn read(&mut self,buf:&mut BytesMut)->Result<usize,std::io::Error>{
+    pub async fn read(&mut self, buf: &mut BytesMut) -> Result<usize, std::io::Error> {
         match self {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(s) => {
                 s.read(buf.chunk_mut()).await
             }
@@ -2470,24 +2216,20 @@ impl HttpStream {
                 #[cfg(not(feature = "use_io_uring"))]
                 return s.read(buf.chunk_mut()).await;
                 #[cfg(feature = "use_io_uring")]
-                let (r,_) = s.read(unsafe{buf.unsafe_clone()}).await;
+                    let (r, _) = s.read(unsafe { buf.unsafe_clone() }).await;
                 #[cfg(feature = "use_io_uring")]
                 r
             }
         }
     }
-
-
-
 }
-
 
 
 #[cfg(not(feature = "use_io_uring"))]
 impl AsyncWrite for HttpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_write(cx, buf),
             HttpStream::Async(stream) => Pin::new(stream).poll_write(cx, buf),
         }
@@ -2495,7 +2237,7 @@ impl AsyncWrite for HttpStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_flush(cx),
             HttpStream::Async(stream) => Pin::new(stream).poll_flush(cx),
         }
@@ -2503,7 +2245,7 @@ impl AsyncWrite for HttpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_shutdown(cx),
             HttpStream::Async(stream) => Pin::new(stream).poll_shutdown(cx),
         }
@@ -2511,17 +2253,15 @@ impl AsyncWrite for HttpStream {
 }
 
 #[cfg(not(feature = "use_io_uring"))]
-
 impl AsyncRead for HttpStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(stream) => {
-                Pin::new(stream).poll_read(cx,buf)
+                Pin::new(stream).poll_read(cx, buf)
             }
             HttpStream::Async(stream) => {
-                Pin::new(stream).poll_read(cx,buf)
-
+                Pin::new(stream).poll_read(cx, buf)
             }
         }
     }
@@ -2529,36 +2269,33 @@ impl AsyncRead for HttpStream {
 
 /// defining http1 implementations for request context
 #[doc(hidden)]
-pub struct Http1Context<'a,const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize> {
-  pub request: IncomingRequest<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
-  pub (crate) stream:&'a mut HttpStream,
-  pub (crate) body_reading_buffer:&'a mut BodyReadingBuffer,
+pub struct Http1Context<'a, const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize> {
+    pub request: IncomingRequest<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+    pub(crate) stream: &'a mut HttpStream,
+    pub(crate) body_reading_buffer: &'a mut BodyReadingBuffer,
 
-  #[cfg(feature = "use_io_uring")]
+    #[cfg(feature = "use_io_uring")]
 
-  pub(crate)  response_buffer:BytesMut,
-  #[cfg(not(feature = "use_io_uring"))]
-  pub(crate)  response_buffer:&'a mut BytesMut,
-  pub (crate) left_bytes:&'a [u8],
-  #[cfg(feature = "accept_transfer_chunked")]
-  pub (crate) to_advance:Option<usize>
+    pub(crate) response_buffer: BytesMut,
+    #[cfg(not(feature = "use_io_uring"))]
+    pub(crate) response_buffer: &'a mut BytesMut,
+    pub(crate) left_bytes: &'a [u8],
+    #[cfg(feature = "accept_transfer_chunked")]
+    pub(crate) to_advance: Option<usize>,
 }
 
 
-impl <'a,const HEADERS_COUNT:usize
-    ,const PATH_QUERY_COUNT:usize> Http1Context<'a,HEADERS_COUNT,PATH_QUERY_COUNT> {
-
-
+impl<'a, const HEADERS_COUNT: usize
+    , const PATH_QUERY_COUNT: usize> Http1Context<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[cfg(feature = "use_io_uring")]
-    pub (crate) fn new(
-        stream:&'a mut HttpStream,
+    pub(crate) fn new(
+        stream: &'a mut HttpStream,
         response_buffer: BytesMut,
-        body_reading_buffer:&'a mut BodyReadingBuffer,
-        left_bytes:&'a[u8],
-        request:IncomingRequest<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-
-    )->Http1Context<'a,HEADERS_COUNT,PATH_QUERY_COUNT> {
+        body_reading_buffer: &'a mut BodyReadingBuffer,
+        left_bytes: &'a [u8],
+        request: IncomingRequest<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+    ) -> Http1Context<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         Self {
             request,
             body_reading_buffer,
@@ -2566,18 +2303,17 @@ impl <'a,const HEADERS_COUNT:usize
             stream,
             left_bytes,
             #[cfg(feature = "accept_transfer_chunked")]
-            to_advance:None
+            to_advance: None,
         }
     }
     #[cfg(not(feature = "use_io_uring"))]
-    pub (crate) fn new(
-                       stream:&'a mut HttpStream,
-                       response_buffer:&'a mut BytesMut,
-                       body_reading_buffer:&'a mut BodyReadingBuffer,
-                       left_bytes:&'a[u8],
-                       request:IncomingRequest<'a,HEADERS_COUNT,PATH_QUERY_COUNT>,
-
-                       )->Http1Context<'a,HEADERS_COUNT,PATH_QUERY_COUNT> {
+    pub(crate) fn new(
+        stream: &'a mut HttpStream,
+        response_buffer: &'a mut BytesMut,
+        body_reading_buffer: &'a mut BodyReadingBuffer,
+        left_bytes: &'a [u8],
+        request: IncomingRequest<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
+    ) -> Http1Context<'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         Self {
             request,
             body_reading_buffer,
@@ -2585,56 +2321,46 @@ impl <'a,const HEADERS_COUNT:usize
             stream,
             left_bytes,
             #[cfg(feature = "accept_transfer_chunked")]
-            to_advance:None
+            to_advance: None,
         }
     }
-
-
-
-
-
-
 
 
     /// getting content-length if the current request
     #[inline]
-    pub fn content_length(&self)->Option<&usize>{
+    pub fn content_length(&self) -> Option<&usize> {
         self.request.content_length()
     }
 
 
-
     #[inline(always)]
     /// getter is for getting data from incoming request like body and request quires
-    pub fn getter<'b>(&'b mut self)->Http1Getter<'b,'a,HEADERS_COUNT,PATH_QUERY_COUNT>{
-
+    pub fn getter<'b>(&'b mut self) -> Http1Getter<'b, 'a, HEADERS_COUNT, PATH_QUERY_COUNT> {
         #[cfg(feature = "accept_transfer_chunked")]
         {
-            return   Http1Getter {
-                body_reading_buffer:  self.body_reading_buffer,
-                left_bytes:self.left_bytes,
+            return Http1Getter {
+                body_reading_buffer: self.body_reading_buffer,
+                left_bytes: self.left_bytes,
                 stream: self.stream,
                 request: &mut self.request,
-                to_advance_bytes: &mut self.to_advance
-            }
+                to_advance_bytes: &mut self.to_advance,
+            };
         }
 
         #[cfg(not(feature = "accept_transfer_chunked"))]
         {
-               Http1Getter {
-                body_reading_buffer:  self.body_reading_buffer,
-                left_bytes:self.left_bytes,
+            Http1Getter {
+                body_reading_buffer: self.body_reading_buffer,
+                left_bytes: self.left_bytes,
                 stream: self.stream,
                 request: &mut self.request,
             }
         }
     }
-
-
 }
 
 #[allow(unused)]
-pub (crate) enum ServingRequestResults{
+pub(crate) enum ServingRequestResults {
     Stop,
     Done,
 }

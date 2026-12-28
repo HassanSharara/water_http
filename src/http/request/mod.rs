@@ -5,7 +5,7 @@ pub use getter::*;
 use std::fmt::{Display,  Formatter};
 pub use body::*;
 pub use crate::http::request::header::{KeyValueList};
-use water_http_utils::request::{CreatingRequestErrors, HttpRequest,headers::HttpHeaders};
+use water_http_utils::request::{CreatingRequestErrors, HttpRequest, headers::HttpHeaders, HttpMethod};
 pub use water_http_utils::request::HttpFirstLine;
 
 
@@ -69,6 +69,10 @@ IncomingRequest<'a, HEADERS_COUNT,PATH_QUERY_COUNT>
     /// get headers
     pub  fn headers(&self) -> &HttpHeaders<'a,HEADERS_COUNT>{
         self.http_request.headers()
+    }
+
+    pub fn method_kind(&self)->HttpMethod {
+        self.first_line().method_kind()
     }
 
     ///
