@@ -52,7 +52,7 @@ pub(crate) fn write_date_header(buf: &mut WaterBuffer<u8>) {
     });
 }
 
-#[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+#[cfg(not(any(feature = "use_only_http1")))]
 pub(crate) fn date_header_value() -> http::HeaderValue {
     thread_local! {
         static VALUE: RefCell<(u64, http::HeaderValue)> =
