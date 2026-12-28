@@ -1211,9 +1211,13 @@ HttpContext<'a,H,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         &mut self,
         matcher:Matcher<H,HEADERS_COUNT,PATH_QUERY_COUNT>,
     ) -> ServingRequestResults {
+        let incoming_method = self.method();
+        if !matches!(self.method(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH") {
+            self.send_status_code_as_final_response(HttpStatusCode::NOT_IMPLEMENTED).await;
+            return ServingRequestResults::Done;
+        }
 
         let path = self.path();
-        let incoming_method = self.method();
         let r = matcher.match_path(incoming_method, path);
 
 
@@ -2289,8 +2293,13 @@ HttpContext<'a,H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>  {
         matcher:Matcher<H,SHARED,HEADERS_COUNT,PATH_QUERY_COUNT>,
     ) -> ServingRequestResults
     {
-        let path = self.path();
         let incoming_method = self.method();
+        if !matches!(self.method(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH") {
+            self.send_status_code_as_final_response(HttpStatusCode::NOT_IMPLEMENTED).await;
+            return ServingRequestResults::Done;
+        }
+
+        let path = self.path();
         let r = matcher.match_path(incoming_method, path);
         if let Some((holder,ref param)) = r {
             if let Some(p) = param {
