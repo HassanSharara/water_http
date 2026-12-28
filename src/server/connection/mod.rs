@@ -372,6 +372,26 @@ impl  ConnectionStream {
                                     }
                                 }
                                 let left_bytes = &buf_bytes[total_request_size..];
+
+                                if !request.headers().has_host {
+                                    response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                    break 'main_loop;
+                                }
+
+                                if let Some(&cl) = request.content_length() {
+                                    if left_bytes.len() < cl
+                                        && request.headers().get_as_bytes("Expect")
+                                        .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
+                                    {
+                                        response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+                                        if handle_responding(&mut response_buffer, stream).await.is_err() {
+                                            break 'main_loop;
+                                        }
+                                    }
+                                }
+
+
                                 #[cfg(feature = "debugging")]
                                 debug!("left bytes {:?}",String::from_utf8_lossy(left_bytes));
                                 #[cfg(feature = "thread_shared_struct")]
@@ -725,6 +745,24 @@ impl  ConnectionStream {
                                   }
                               }
                               let left_bytes = &buf_bytes[total_request_size..];
+
+                              if !request.headers().has_host {
+                                  response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                  break 'main_loop;
+                              }
+
+                              if let Some(&cl) = request.content_length() {
+                                  if left_bytes.len() < cl
+                                      && request.headers().get_as_bytes("Expect")
+                                      .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
+                                  {
+                                      response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+                                      if crate::server::connection::handle_responding(&mut response_buffer, stream).await.is_err() {
+                                          break 'main_loop;
+                                      }
+                                  }
+                              }
 
                               #[cfg(feature = "debugging")]
                               debug!("left bytes {:?}",String::from_utf8_lossy(left_bytes));
