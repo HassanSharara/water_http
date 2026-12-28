@@ -627,6 +627,8 @@ impl  ConnectionStream {
                                     String::from_utf8_lossy(reading_buffer.chunk())
                                   );
                                 }
+                                response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                flush_and_shutdown_write(&mut response_buffer, stream).await;
                                 break 'main_loop
                             }
                         }
@@ -974,7 +976,9 @@ impl  ConnectionStream {
                                     String::from_utf8_lossy(reading_buffer.chunk())
                                   );
                               }
-                              break 'main_loop;
+                              response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                              crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                              break 'main_loop
 
                           }
                       }
