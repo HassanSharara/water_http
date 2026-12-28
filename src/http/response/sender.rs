@@ -20,6 +20,7 @@ use serde::Serialize;
 use tokio::io::{AsyncWriteExt,AsyncReadExt};
 use water_buffer::WaterBuffer;
 use crate::http::{FileRSender, ResponseData};
+use crate::http::date_setter::write_date_header;
 use crate::http::status_code::{HttpStatusCode as StatusCode, HttpStatusCode};
 use crate::server::connection::handle_responding;
 use crate::server::errors::{ServerError, WaterErrors};
@@ -719,6 +720,7 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
         buf.extend_from_slice(b" ");
         buf.extend_from_slice(http_status.label.as_bytes());
         buf.extend_from_slice(b"\r\n");
+        write_date_header(buf);
         self.is_status_written = true;
     }
 
