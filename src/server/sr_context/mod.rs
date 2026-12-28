@@ -855,9 +855,10 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[inline(always)]
     /// for sending back status code as final response
     pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
+        let is_head = self.method_kind() == HttpMethod::Head;
         let mut sender = self.sender();
         sender.send_status_code(status);
-        if self.method_kind() == HttpMethod::Head {
+        if is_head{
             sender.extend_write_buffer(b"\r\n");
             return;
         }
@@ -1823,13 +1824,13 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         sender.send_str(value).await
     }
 
-    /// for sending back status code as final response
     #[inline(always)]
     /// for sending back status code as final response
     pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
+        let is_head = self.method_kind() == HttpMethod::Head;
         let mut sender = self.sender();
         sender.send_status_code(status);
-        if self.method_kind() == HttpMethod::Head {
+        if is_head{
             sender.extend_write_buffer(b"\r\n");
             return;
         }
