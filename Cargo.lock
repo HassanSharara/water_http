@@ -1218,9 +1218,8 @@ dependencies = [
 
 [[package]]
 name = "water_http_utils"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db23083978536dc0989e84dbc50ef5e5f804560533680c186eee04c04a07452c"
+version = "0.4.4-beta.1"
+source = "git+https://github.com/HassanSharara/water_http_utils?rev=7a6b4fa#7a6b4fa8c9ae8af85c44064296bbe2cfd9fe92d3"
 dependencies = [
  "chrono",
  "memchr",
