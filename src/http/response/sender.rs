@@ -21,7 +21,11 @@ use tokio::io::{AsyncWriteExt,AsyncReadExt};
 use water_buffer::WaterBuffer;
 use water_http_utils::request::HttpMethod;
 use crate::http::{FileRSender, ResponseData};
-use crate::http::date_setter::{date_header_value, write_date_header};
+use crate::http::date_setter::{write_date_header};
+
+#[cfg(not(any(feature = "use_io_uring",feature = "use_only_http1")))]
+use crate::http::date_setter::date_header_value;
+
 use crate::http::status_code::{HttpStatusCode as StatusCode, HttpStatusCode};
 use crate::server::connection::handle_responding;
 use crate::server::errors::{ServerError, WaterErrors};
