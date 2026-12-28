@@ -580,6 +580,12 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
 
 
+    // Then call it at the very top of `serve_ef_inner`, before routing:
+    //
+    //     if self.solve_conflicts().await.is_err() {
+    //         return ServingRequestResults::Stop;
+    //     }
+    /// for getting the body parsed as [Deserialize] json struct
     pub async fn get_body_as_json<'b, V: Deserialize<'b>>(&mut self) -> Result<V, serde_json::Error> {
         let body = self.get_body_full_bytes().await;
         match body {
@@ -855,13 +861,8 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[inline(always)]
     /// for sending back status code as final response
     pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
-        let is_head = self.method_kind() == HttpMethod::Head;
         let mut sender = self.sender();
         sender.send_status_code(status);
-        if is_head{
-            sender.extend_write_buffer(b"\r\n");
-            return;
-        }
         _ = sender.send_data_as_final_response(ResponseData::Str("")).await;
     }
 
@@ -1824,16 +1825,12 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         sender.send_str(value).await
     }
 
+    /// for sending back status code as final response
     #[inline(always)]
     /// for sending back status code as final response
     pub async fn send_status_code_as_final_response(&mut self, status: HttpStatusCode) {
-        let is_head = self.method_kind() == HttpMethod::Head;
         let mut sender = self.sender();
         sender.send_status_code(status);
-        if is_head{
-            sender.extend_write_buffer(b"\r\n");
-            return;
-        }
         _ = sender.send_data_as_final_response(ResponseData::Str("")).await;
     }
 
