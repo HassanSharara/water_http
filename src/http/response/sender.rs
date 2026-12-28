@@ -19,8 +19,9 @@ use serde::Serialize;
 #[cfg(not(feature = "use_io_uring"))]
 use tokio::io::{AsyncWriteExt,AsyncReadExt};
 use water_buffer::WaterBuffer;
+use water_http_utils::request::HttpMethod;
 use crate::http::{FileRSender, ResponseData};
-use crate::http::date_setter::write_date_header;
+use crate::http::date_setter::{date_header_value, write_date_header};
 use crate::http::status_code::{HttpStatusCode as StatusCode, HttpStatusCode};
 use crate::server::connection::handle_responding;
 use crate::server::errors::{ServerError, WaterErrors};
@@ -303,13 +304,31 @@ impl<'a,'b,const H:usize,const Q:usize> Http2Sender<'a,'b,H,Q> {
         }
         Err(())
     }
+
+    #[inline(always)]
+    fn is_head(&self) -> bool {
+        self.context.request_batch.0.method() == http::Method::HEAD
+    }
+
+    /// sends the headers and ends the stream, with no body
+    fn end_head(&mut self) -> Result<(), ()> {
+        if let Some(stream) = self.send_stream.as_mut() {
+            return stream.send_data(Bytes::new(), true).map_err(|_| ());
+        }
+        if self.response_builder.is_none() {
+            self.send_status_code(StatusCode::OK);
+        }
+        let response = self.response_builder.take().ok_or(())?.body(()).map_err(|_| ())?;
+        self.context.request_batch.1.send_response(response, true).map(|_| ()).map_err(|_| ())
+    }
 }
 
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 impl<'a,'b,const H:usize,const Q:usize> HttpSenderTrait for Http2Sender<'a,'b,H,Q> {
     fn send_status_code(&mut self, http_status: StatusCode) {
         if self.response_builder.is_some() {return;}
-        let response = H2Response::builder().status(http_status.status.get());
+        let response = H2Response::builder().status(http_status.status.get())
+            .header(http::header::DATE, date_header_value());;
         self.response_builder = Some(response);
     }
 
@@ -332,6 +351,7 @@ impl<'a,'b,const H:usize,const Q:usize> HttpSenderTrait for Http2Sender<'a,'b,H,
     }
 
     async fn send_data_as_final_response(&mut self, data: ResponseData<'_>) -> Result<(),()> {
+        if self.is_head() { return self.end_head() }
         if let Some(ref mut stream) = self.send_stream {
             let data = data.as_bytes().to_vec();
             _ = stream.send_data(Bytes::from(data),true);
@@ -770,7 +790,10 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
             len.put_into(self.context.response_buffer);
         }
         self.context.response_buffer.extend_from_slice(b"\r\n\r\n");
-        self.context.response_buffer.extend_from_slice(data);
+        if self.context.request.method_kind() != HttpMethod::Head {
+            self.context.response_buffer.extend_from_slice(data);
+
+        }
         Ok(())
     }
 

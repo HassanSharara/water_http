@@ -51,3 +51,22 @@ pub(crate) fn write_date_header(buf: &mut WaterBuffer<u8>) {
         buf.extend_from_slice(&cache.1);
     });
 }
+
+#[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+pub(crate) fn date_header_value() -> http::HeaderValue {
+    thread_local! {
+        static VALUE: RefCell<(u64, http::HeaderValue)> =
+            RefCell::new((u64::MAX, http::HeaderValue::from_static("")));
+    }
+    let secs = unix_secs();
+    VALUE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != secs {
+            let date = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(secs));
+            if let Ok(value) = http::HeaderValue::from_str(&date) {
+                *cache = (secs, value);
+            }
+        }
+        cache.1.clone() // cheap: shares the same bytes
+    })
+}
