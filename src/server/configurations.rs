@@ -184,7 +184,9 @@ pub struct ServerConfigurations {
 
     /// how many listeners
     pub listeners_count:usize,
-    pub max_buffer_size_for_cache:usize,
+    pub max_buffer_size_for_cache_reading_buffers:usize,
+    pub max_buffer_size_for_cache_writing_buffers:usize,
+    pub max_buffer_size_for_cache_body_buffers:usize,
 
     /// default buffer size for initiating buffer for reading
     pub default_read_buffer_size:usize,
@@ -257,16 +259,18 @@ impl ServerConfigurations {
             max_request_size:100_000_000,
             max_body_size:1024 * 10,
             listeners_count:1,
+            max_buffer_size_for_cache_reading_buffers: READING_BUF_LEN,
+            max_buffer_size_for_cache_writing_buffers: WRITING_BUF_LEN,
             #[cfg(feature = "apply_serving_request_timeout")]
             max_request_timeout_in_seconds:20,
             worker_threads_count:worker_threads,
-            max_buffer_size_for_cache:WRITING_BUF_LEN,
             default_read_buffer_size:READING_BUF_LEN,
             default_write_buffer_size:WRITING_BUF_LEN,
             default_body_buffer_size:EACH_REQUEST_BODY_READING_BUFFER,
-            max_cached_buffers_count:100,
+            max_cached_buffers_count:2,
             #[cfg(feature = "on_accept_connection")]
             on_accept_connection: None,
+            max_buffer_size_for_cache_body_buffers: EACH_REQUEST_BODY_READING_BUFFER,
         }
     }
 

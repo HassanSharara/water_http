@@ -332,7 +332,7 @@ impl<'a,'b,const H:usize,const Q:usize> HttpSenderTrait for Http2Sender<'a,'b,H,
     fn send_status_code(&mut self, http_status: StatusCode) {
         if self.response_builder.is_some() {return;}
         let response = H2Response::builder().status(http_status.status.get())
-            .header(http::header::DATE, date_header_value());;
+            .header(http::header::DATE, date_header_value());
         self.response_builder = Some(response);
     }
 

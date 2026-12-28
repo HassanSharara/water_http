@@ -79,12 +79,23 @@ impl PooledWaterBuffer {
         self.inner.take().expect("Buffer already taken or dropped")
     }
 
+    #[inline(always)]
+    fn conf_cap(ty:PooledBufferType)->usize{
+        let conf = crate::server::get_server_config();
+        match ty {
+            PooledBufferType::Read => {conf.max_buffer_size_for_cache_reading_buffers}
+            PooledBufferType::Write => {conf.max_buffer_size_for_cache_writing_buffers}
+            PooledBufferType::Body => {conf.max_buffer_size_for_cache_body_buffers}
+        }
+    }
+
+
     pub fn recycle(buf: WaterBuffer, ty: PooledBufferType) {
         let conf = crate::server::get_server_config();
 
         // 1. Check if the buffer is too large to keep in memory (Prevent bloat)
         // 2. Check if the cache is already full (Prevent leak)
-        if buf.cap() <= conf.max_buffer_size_for_cache {
+        if buf.cap() <= Self::conf_cap(ty)  {
             ty.with_cache(|cache| {
                 let mut cache = cache.borrow_mut();
                 // We use the config value here instead of a CONST
