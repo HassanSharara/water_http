@@ -57,7 +57,6 @@ pub use crate::server::sr_context::context_accessories::{ContextAccessories, Hea
 use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::util::contains_ignore_ascii_case;
-use crate::util::parse_range;
 
 pub(crate) enum Protocol<'a, const HEADERS_COUNT: usize
     , const PATH_QUERY_COUNT: usize> {
@@ -931,49 +930,15 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     /// Some(Ok((start, end))): end is exclusive
     #[inline(always)]
     /// for sending files this function auto support for sending videos
-    pub async fn send_file(&mut self, mut file: FileRSender<'_>) -> SendingFileResults {
-        if !file.path.exists() { return SendingFileResults::FileNotFound; }
-        // let range = self.get_from_headers("Range");
-        // if let Some(range) = range {
-        //     let mut range = range.split("=").last().unwrap_or("").split("-");
-        //     let mut start = None;
-        //     let mut end = None;
-        //     if let Some(s) = range.next() {
-        //         if let Ok(s) = s.parse::<usize>() {
-        //             start = Some(s);
-        //         }
-        //     } else {}
-        //     if let Some(e) = range.next() {
-        //         if let Ok(e) = e.parse::<usize>() {
-        //             end = Some(e);
-        //         }
-        //     }
-        //     file.set_bytes_range(start,end);
-        //
-        // }
-        let size = match tokio::fs::metadata(file.path).await {
-            Ok(meta) => meta.len() as usize,
-            Err(_) => return SendingFileResults::FileNotFound,
-        };
-        // keep a range that the handler has already set
-        if file.range.is_none() {
-            let range = self
-                .get_from_headers("Range")
-                .and_then(|h| parse_range(&h, size));
-            match range {
-                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
-                Some(Err(())) => {
-                    _ = self
-                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
-                        .await;
-                    return SendingFileResults::RangesNotSatisfied;
-                }
-                None => {}
-            }
-        }
+    pub async fn send_file(&mut self, file: FileRSender<'_>) -> SendingFileResults {
         let mut sender = self.sender();
-
-        return sender.send_file(file).await;
+        let res = sender.send_file(file).await;
+        if matches!(res, SendingFileResults::RangesNotSatisfied) {
+            _ = self
+                .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                .await;
+        }
+        res
     }
 
     #[inline(always)]
@@ -1889,49 +1854,15 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
     /// for sending files
     /// this function auto support for sending videos
-    pub async fn send_file(&mut self, mut file: FileRSender<'_>) -> SendingFileResults {
-        if !file.path.exists() { return SendingFileResults::FileNotFound; }
-        // let range = self.get_from_headers("Range");
-        // if let Some(range) = range {
-        //     let mut range = range.split("=").last().unwrap_or("").split("-");
-        //     let mut start = None;
-        //     let mut end = None;
-        //     if let Some(s) = range.next() {
-        //         if let Ok(s) = s.parse::<usize>() {
-        //             start = Some(s);
-        //         }
-        //     } else {}
-        //     if let Some(e) = range.next() {
-        //         if let Ok(e) = e.parse::<usize>() {
-        //             end = Some(e);
-        //         }
-        //     }
-        //     file.set_bytes_range(start,end);
-        //
-        // }
-        let size = match tokio::fs::metadata(file.path).await {
-            Ok(meta) => meta.len() as usize,
-            Err(_) => return SendingFileResults::FileNotFound,
-        };
-        // keep a range that the handler has already set
-        if file.range.is_none() {
-            let range = self
-                .get_from_headers("Range")
-                .and_then(|h| parse_range(&h, size));
-            match range {
-                Some(Ok((start, end))) => file.set_bytes_range(Some(start), Some(end)),
-                Some(Err(())) => {
-                    _ = self
-                        .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
-                        .await;
-                    return SendingFileResults::RangesNotSatisfied;
-                }
-                None => {}
-            }
-        }
+    pub async fn send_file(&mut self, file: FileRSender<'_>) -> SendingFileResults {
         let mut sender = self.sender();
-
-        return sender.send_file(file).await;
+        let res = sender.send_file(file).await;
+        if matches!(res, SendingFileResults::RangesNotSatisfied) {
+            _ = self
+                .send_status_code_as_final_response(HttpStatusCode::RANGE_NOT_SATISFIABLE)
+                .await;
+        }
+        res
     }
 
 
