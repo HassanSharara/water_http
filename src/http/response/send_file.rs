@@ -466,12 +466,75 @@ async fn read_chunk_owned(file: &Arc<std::fs::File>, left: usize, offset: u64) -
     Ok(buf)
 }
 
+/// Inline Linux `sendfile(2)` helpers (previously referenced a missing `super::sendfile` module).
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
+mod linux_sendfile {
+    use std::os::fd::AsRawFd;
+
+    pub fn set_cork(stream: &tokio::net::TcpStream, on: bool) {
+        let val: libc::c_int = if on { 1 } else { 0 };
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CORK,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    pub fn abort(stream: &tokio::net::TcpStream) {
+        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            );
+        }
+    }
+
+    pub async fn send_file(
+        stream: &tokio::net::TcpStream,
+        file: &std::fs::File,
+        offset: u64,
+        mut len: usize,
+    ) -> std::io::Result<()> {
+        let mut off: libc::off_t = offset as libc::off_t;
+        while len > 0 {
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                let n = unsafe {
+                    libc::sendfile(stream.as_raw_fd(), file.as_raw_fd(), &mut off, len)
+                };
+                if n > 0 {
+                    Ok(n as usize)
+                } else if n == 0 {
+                    Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }) {
+                Ok(sent) => len -= sent,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    stream.writable().await?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// the raw socket, None for TLS
 #[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
 #[allow(unreachable_patterns)]
-fn plain_tcp(stream: &crate::server::connection::WaterStream) -> Option<&tokio::net::TcpStream> {
+fn plain_tcp(stream: &crate::server::HttpStream) -> Option<&tokio::net::TcpStream> {
     match stream {
-        crate::server::connection::WaterStream::TOStream(s) => Some(s),
+        crate::server::HttpStream::Async(s) => Some(s),
         _ => None,
     }
 }
@@ -481,7 +544,7 @@ fn plain_tcp(stream: &crate::server::connection::WaterStream) -> Option<&tokio::
 fn abort_connection<const H: usize, const Q: usize>(_sender: &mut Http1Sender<'_, '_, H, Q>) {
     #[cfg(target_os = "linux")]
     if let Some(stream) = plain_tcp(_sender.context.stream) {
-        super::sendfile::abort(stream);
+        linux_sendfile::abort(stream);
     }
 }
 
@@ -491,9 +554,8 @@ async fn send_zero_copy<const H: usize, const Q: usize>(
     sender: &mut Http1Sender<'_, '_, H, Q>,
     opened: &Opened,
 ) -> SendingFileResults {
-    use super::sendfile;
     if let Some(stream) = plain_tcp(sender.context.stream) {
-        sendfile::set_cork(stream, true);
+        linux_sendfile::set_cork(stream, true);
     }
     if sender.flush().await.is_err() {
         return SendingFileResults::ErrorWhileSendingBytesToClient;
@@ -501,10 +563,10 @@ async fn send_zero_copy<const H: usize, const Q: usize>(
     let Some(stream) = plain_tcp(sender.context.stream) else {
         return SendingFileResults::ErrorWhileSendingBytesToClient;
     };
-    let sent = sendfile::send_file(stream, &[], &opened.file, opened.start as u64, opened.len).await;
-    sendfile::set_cork(stream, false);
+    let sent = linux_sendfile::send_file(stream, &opened.file, opened.start as u64, opened.len).await;
+    linux_sendfile::set_cork(stream, false);
     if sent.is_err() {
-        sendfile::abort(stream);
+        linux_sendfile::abort(stream);
         return SendingFileResults::ErrorWhileSendingBytesToClient;
     }
     SendingFileResults::Success
