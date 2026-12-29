@@ -28,7 +28,6 @@ pub use encoding::*;
 pub use capsule::*;
 
 use std::io as stdio;
-use std::io::ErrorKind;
 #[cfg(not(feature = "use_io_uring"))]
 use std::net::SocketAddr;
 #[cfg(not(feature = "use_io_uring"))]
@@ -38,7 +37,6 @@ use std::net::{ ToSocketAddrs};
 
 #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
 use std::sync::{Arc};
-use std::time::Duration;
 #[cfg(all(not(feature = "use_tokio_send"),not(feature = "use_io_uring")))]
 use tokio::task::LocalSet;
 #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
@@ -397,10 +395,7 @@ async fn run_server_with_address<
 
     #[cfg(feature = "debugging")]
     let connections_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    const INITIAL_BACKOFF: Duration = Duration::from_millis(1);
-    const MAX_BACKOFF: Duration = Duration::from_millis(250);
 
-    let mut backoff = INITIAL_BACKOFF;
 
     loop {
         match listener.accept().await {
@@ -482,28 +477,10 @@ async fn run_server_with_address<
                 //     tokio::task::yield_now().await;
                 // }
             }
-            Err(e) => {
-                match e.kind() {
-                    // Interrupted by signal; retry immediately
-                    ErrorKind::Interrupted => continue,
-
-                    // Common transient client/FD pressure errors: back off exponentially
-                    ErrorKind::ConnectionAborted
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::WouldBlock => {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                    }
-
-                    // Exhausted FDs / resource limits or other OS errors: back off + log/metric
-                    _ => {
-                        #[cfg(feature = "debugging")]
-                        eprintln!("accept() error: {e} (backoff={backoff:?})");
-
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                    }
-                }
+            Err(_) => {
+                // Yield on errors to prevent a hot-loop (e.g. EMFILE)
+                tokio::task::yield_now().await;
+            }
         }
     }
 }
