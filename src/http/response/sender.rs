@@ -456,7 +456,10 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
         }
         #[cfg(not(feature = "use_io_uring"))]
         {
-            match self.context.stream.write_all(bytes).await {
+            if self.context.stream.write_all(bytes).await.is_err() {
+                return Err(());
+            }
+            match self.context.stream.flush().await {
                 Ok(_) => Ok(()),
                 Err(_) => Err(())
             }

@@ -367,7 +367,8 @@ impl  ConnectionStream {
                                     let config = get_server_config().max_request_size;
                                     if *cl + total_request_size  >  config {
                                         let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                        let _ = stream.write_all(response).await;
+                                        response_buffer.extend_from_slice(response);
+                                        flush_and_shutdown_write(&mut response_buffer, stream).await;
                                         break 'main_loop;
                                     }
                                 }
