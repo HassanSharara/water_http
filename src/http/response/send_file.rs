@@ -1,5 +1,6 @@
 //! Everything about sending files. Sibling module of sender.rs.
-//! Caches open file handles and sizes (never contents). Linux fast path.
+//! Caches open file handles and sizes (never contents).
+//! Linux plaintext HTTP/1 uses sendfile (see sendfile.rs), everything else copies in chunks.
 use super::sender::{Http1Sender, HttpSenderTrait, SendingFileResults};
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use super::sender::Http2Sender;
@@ -10,12 +11,16 @@ use std::sync::Arc;
 #[cfg(feature = "use_io_uring")]
 use crate::server::WRITING_FILES_BUF_LEN as CHUNK_URING;
 
-/// the only file data held per download
+/// read buffer per download on the copying path
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
 const CHUNK: usize = 16 * 1024;
+/// without a page cache probe every read is a thread hop, so read more per hop
+#[cfg(all(not(target_os = "linux"), not(feature = "use_io_uring")))]
+const CHUNK: usize = 64 * 1024;
 
 struct Opened<'p> {
     file: Arc<std::fs::File>,
-    #[cfg_attr(not(feature = "use_io_uring"), allow(dead_code))]
+    #[cfg(feature = "use_io_uring")]
     path: std::path::PathBuf,
     content_type: Option<&'p str>,
     file_size: usize,
@@ -78,7 +83,8 @@ fn write_file_head<S: HttpSenderTrait>(sender: &mut S, opened: &Opened<'_>, disp
     });
     let content_type = opened.content_type.unwrap_or("application/octet-stream");
     sender.set_header_ef("Content-Type", content_type.as_bytes());
-    if let Some(d) = disposition {
+    // a CR or LF would let a file name inject headers
+    if let Some(d) = disposition.filter(|d| !d.contains(['\r', '\n'])) {
         sender.set_header_ef("Content-Disposition", d);
     }
     if let Some(encoding) = opened.encoding {
@@ -94,7 +100,6 @@ fn write_file_head<S: HttpSenderTrait>(sender: &mut S, opened: &Opened<'_>, disp
     }
     sender.set_header_ef("Content-Length", opened.len);
 }
-
 
 /// server preference, used when the client's q values are equal
 const ENCODINGS: [(&str, &str); 3] = [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")];
@@ -170,14 +175,19 @@ fn open_for_sending<'p>(
     };
     let content_type = crate::util::content_type_from_file_path(&path);
     let vary = may_encode && is_compressible(content_type);
-    let mut chosen = path.to_path_buf();
+    #[cfg(feature = "use_io_uring")]
+        let mut chosen = path.to_path_buf();
     let mut encoding = None;
 
     if vary && range.is_none() {
         if let Some(accept) = accept_encoding {
             for (_, name, suffix) in ranked(accept).into_iter().flatten() {
-                if let Some(hit) = open_sidecar(path, suffix, &handle) {
-                    (chosen, handle) = hit;
+                if let Some((_sidecar, hit)) = open_sidecar(path, suffix, &handle) {
+                    handle = hit;
+                    #[cfg(feature = "use_io_uring")]
+                    {
+                        chosen = _sidecar;
+                    }
                     encoding = Some(name);
                     break;
                 }
@@ -199,14 +209,28 @@ fn open_for_sending<'p>(
         }
     };
 
-    Ok(Opened { file: handle.file, path: chosen, content_type, file_size, start, len: end - start, encoding, vary })
+    Ok(Opened {
+        file: handle.file,
+        #[cfg(feature = "use_io_uring")]
+        path: chosen,
+        content_type,
+        file_size,
+        start,
+        len: end - start,
+        encoding,
+        vary,
+    })
 }
 
-/// Reads the next piece. Page cache hits are served inline, a miss goes to the blocking pool.
+/// Reads the next piece. On Linux page cache hits are served inline,
+/// everything else goes to the blocking pool.
 #[cfg(not(feature = "use_io_uring"))]
 async fn read_chunk(file: &Arc<std::fs::File>, buf: &mut Vec<u8>, left: usize, offset: u64) -> std::io::Result<()> {
     let want = left.min(CHUNK);
     buf.resize(want, 0);
+    if want == 0 {
+        return Ok(());
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -216,8 +240,8 @@ async fn read_chunk(file: &Arc<std::fs::File>, buf: &mut Vec<u8>, left: usize, o
         let n = unsafe {
             libc::preadv2(file.as_raw_fd(), &iov, 1, offset as libc::off_t, libc::RWF_NOWAIT)
         };
-        if n > 0 || want == 0 {
-            buf.truncate(n.max(0) as usize);
+        if n > 0 {
+            buf.truncate(n as usize);
             return Ok(());
         }
     }
@@ -229,7 +253,7 @@ async fn read_chunk(file: &Arc<std::fs::File>, buf: &mut Vec<u8>, left: usize, o
             let n = std::os::unix::fs::FileExt::read_at(&*file, &mut owned, offset)?;
         #[cfg(windows)]
             let n = std::os::windows::fs::FileExt::seek_read(&*file, &mut owned, offset)?;
-        if n == 0 && want > 0 {
+        if n == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
         }
         owned.truncate(n);
@@ -238,6 +262,50 @@ async fn read_chunk(file: &Arc<std::fs::File>, buf: &mut Vec<u8>, left: usize, o
         .await
         .map_err(std::io::Error::other)??;
     Ok(())
+}
+
+/// the raw socket, None for TLS
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
+#[allow(unreachable_patterns)]
+fn plain_tcp(stream: &crate::server::connection::WaterStream) -> Option<&tokio::net::TcpStream> {
+    match stream {
+        crate::server::connection::WaterStream::TOStream(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// the response is incomplete, so the connection must not be reused (Linux plaintext only)
+#[cfg(not(feature = "use_io_uring"))]
+fn abort_connection<const H: usize, const Q: usize>(_sender: &mut Http1Sender<'_, '_, H, Q>) {
+    #[cfg(target_os = "linux")]
+    if let Some(stream) = plain_tcp(_sender.context.stream) {
+        super::sendfile::abort(stream);
+    }
+}
+
+/// headers, then the body straight from the page cache to the socket
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
+async fn send_zero_copy<const H: usize, const Q: usize>(
+    sender: &mut Http1Sender<'_, '_, H, Q>,
+    opened: &Opened<'_>,
+) -> SendingFileResults {
+    use super::sendfile;
+    if let Some(stream) = plain_tcp(sender.context.stream) {
+        sendfile::set_cork(stream, true);
+    }
+    if sender.flush().await.is_err() {
+        return SendingFileResults::ErrorWhileSendingBytesToClient;
+    }
+    let Some(stream) = plain_tcp(sender.context.stream) else {
+        return SendingFileResults::ErrorWhileSendingBytesToClient;
+    };
+    let sent = sendfile::send_file(stream, &[], &opened.file, opened.start as u64, opened.len).await;
+    sendfile::set_cork(stream, false);
+    if sent.is_err() {
+        sendfile::abort(stream);
+        return SendingFileResults::ErrorWhileSendingBytesToClient;
+    }
+    SendingFileResults::Success
 }
 
 #[cfg(not(feature = "use_io_uring"))]
@@ -264,6 +332,16 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
         };
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        if pc.edit_each_chunk.is_none() && plain_tcp(sender.context.stream).is_some() {
+            write_file_head(sender, &opened, pc.content_disposition.as_ref());
+            sender.extend_write_buffer(b"\r\n");
+            return send_zero_copy(sender, &opened).await;
+        }
+    }
+
+    // copying path: TLS, edit_each_chunk, or not Linux
     let mut offset = opened.start as u64;
     let mut left = opened.len;
     let mut buf = Vec::with_capacity(left.min(CHUNK));
@@ -285,6 +363,7 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
 
     while left > 0 {
         if read_chunk(&opened.file, &mut buf, left, offset).await.is_err() {
+            abort_connection(sender);
             return SendingFileResults::ReadingFileBytesError;
         }
         if let Some(ref mut callback) = pc.edit_each_chunk {
