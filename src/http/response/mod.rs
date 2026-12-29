@@ -2,6 +2,7 @@ mod writer;
 mod sender;
 mod file_response;
 pub(crate) mod date_setter;
+pub (crate) mod send_file;
 
 
 pub use file_response::*;
