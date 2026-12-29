@@ -1093,6 +1093,9 @@ pub (crate) async fn handle_responding<'e,
     if let Err(_) = stream.write_all(&response_buf).await {
         return Err("can not write data to given buffer");
     }
+    if let Err(_) = stream.flush().await {
+        return Err("can not flush data to stream");
+    }
     response_buf.clear();
     Ok(())
 }
