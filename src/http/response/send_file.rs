@@ -1,27 +1,36 @@
 //! Everything about sending files. Sibling module of sender.rs.
+//! Uses tokio::fs only and keeps no file in memory.
 use super::sender::{Http1Sender, HttpSenderTrait, SendingFileResults};
 #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use super::sender::Http2Sender;
 use crate::http::FileRSender;
 use crate::http::status_code::HttpStatusCode;
 use water_http_utils::request::HttpMethod;
+use std::fs::Metadata; // only the type that tokio::fs returns
 #[cfg(feature = "use_io_uring")]
-use crate::server::WRITING_FILES_BUF_LEN;
+use crate::server::WRITING_FILES_BUF_LEN as CHUNK_URING;
+
+#[cfg(not(feature = "use_io_uring"))]
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// the only file data held per download
+const CHUNK: usize = 16 * 1024;
 
 struct Opened<'p> {
-    file: std::fs::File,
+    file: tokio::fs::File,
+    path: std::path::PathBuf, // the representation that was opened
     content_type: Option<&'p str>,
-    file_size: usize, // size of the representation being sent
+    file_size: usize,
     start: usize,
     len: usize,
     encoding: Option<&'static str>,
     vary: bool,
 }
 
-fn open_regular(path: &std::path::Path) -> Option<(std::fs::File, usize)> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then(|| (file, meta.len() as usize))
+async fn open_regular(path: &std::path::Path) -> Option<(tokio::fs::File, Metadata)> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then_some((file, meta))
 }
 
 fn write_file_head<S: HttpSenderTrait>(sender: &mut S, opened: &Opened<'_>, disposition: Option<&String>) {
@@ -50,10 +59,6 @@ fn write_file_head<S: HttpSenderTrait>(sender: &mut S, opened: &Opened<'_>, disp
     sender.set_header_ef("Content-Length", opened.len);
 }
 
-/// first chunk leaves in the same write as the headers
-const FIRST_CHUNK: usize = 16 * 1024;
-/// upper bound of the read buffer per active download
-const CHUNK: usize = 64 * 1024;
 
 /// server preference, used when the client's q values are equal
 const ENCODINGS: [(&str, &str); 3] = [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")];
@@ -104,20 +109,21 @@ fn ranked(header: &str) -> [Option<(f32, &'static str, &'static str)>; 3] {
 }
 
 /// precompressed sibling, ignored when older than the original
-fn open_sidecar(
+async fn open_sidecar(
     path: &std::path::Path,
     suffix: &str,
-    original: &std::fs::File,
-) -> Option<(std::fs::File, usize)> {
+    original: &Metadata,
+) -> Option<(std::path::PathBuf, tokio::fs::File, Metadata)> {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
-    let (file, size) = open_regular(name.as_ref())?;
-    let fresh = file.metadata().ok()?.modified().ok()?
-        >= original.metadata().ok()?.modified().ok()?;
-    fresh.then_some((file, size))
+    let name = std::path::PathBuf::from(name);
+    let (file, meta) = open_regular(&name).await?;
+    (meta.modified().ok()? >= original.modified().ok()?).then_some((name, file, meta))
 }
 
-fn open_for_sending<'p>(
+/// Opens the file or its precompressed sibling and resolves the range.
+/// Nothing is written to the response here.
+async fn open_for_sending<'p>(
     path: &'p std::path::Path,
     range: Option<(Option<usize>, Option<usize>)>,
     may_encode: bool,
@@ -127,24 +133,27 @@ fn open_for_sending<'p>(
     if path.file_name().is_none() {
         return Err(SendingFileResults::FileNotFound);
     }
-    let Some((mut file, mut file_size)) = open_regular(path) else {
+    let Some((mut file, mut meta)) = open_regular(path).await else {
         return Err(SendingFileResults::ErrorWhileOpeningTheFile);
     };
     let content_type = crate::util::content_type_from_file_path(&path);
     let vary = may_encode && is_compressible(content_type);
+    let mut chosen = path.to_path_buf();
     let mut encoding = None;
 
     if vary && range.is_none() {
         if let Some(accept) = accept_encoding {
             for (_, name, suffix) in ranked(accept).into_iter().flatten() {
-                if let Some((f, size)) = open_sidecar(path, suffix, &file) {
-                    (file, file_size, encoding) = (f, size, Some(name));
+                if let Some(hit) = open_sidecar(path, suffix, &meta).await {
+                    (chosen, file, meta) = hit;
+                    encoding = Some(name);
                     break;
                 }
             }
         }
     }
 
+    let file_size = meta.len() as usize;
     let (start, end) = match range {
         None => (0, file_size),
         Some((from, to)) => {
@@ -158,57 +167,19 @@ fn open_for_sending<'p>(
         }
     };
 
-    Ok(Opened { file, content_type, file_size, start, len: end - start, encoding, vary })
+    Ok(Opened { file, path: chosen, content_type, file_size, start, len: end - start, encoding, vary })
 }
 
-/// positional read, available under a different name on each platform
-#[cfg(all(unix, not(feature = "use_io_uring")))]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buf, offset)
-}
-
-#[cfg(all(windows, not(feature = "use_io_uring")))]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
-}
-
-/// Reads up to `want` bytes at `offset`. Cached data is read inline,
-/// only a page cache miss goes to the blocking pool.
+/// reads the next piece, at most CHUNK bytes and never past the range
 #[cfg(not(feature = "use_io_uring"))]
-async fn read_chunk(
-    file: &std::sync::Arc<std::fs::File>,
-    mut buf: Vec<u8>,
-    want: usize,
-    offset: u64,
-) -> std::io::Result<Vec<u8>> {
-    buf.resize(want, 0);
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: want };
-        // SAFETY: iov points to `want` initialised bytes owned by `buf`
-        let n = unsafe {
-            libc::preadv2(file.as_raw_fd(), &iov, 1, offset as libc::off_t, libc::RWF_NOWAIT)
-        };
-        if n > 0 || want == 0 {
-            buf.truncate(n.max(0) as usize);
-            return Ok(buf);
-        }
+async fn read_chunk(file: &mut tokio::fs::File, buf: &mut Vec<u8>, left: usize) -> std::io::Result<()> {
+    buf.resize(left.min(CHUNK), 0);
+    let n = file.read(buf).await?;
+    if n == 0 && left > 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-
-    // miss, unsupported filesystem, or unexpected end: the normal read decides
-    let file = file.clone();
-    tokio::task::spawn_blocking(move || {
-        let n = read_at(&file, &mut buf, offset)?;
-        if n == 0 && want > 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf.truncate(n);
-        Ok(buf)
-    })
-        .await
-        .map_err(std::io::Error::other)?
+    buf.truncate(n);
+    Ok(())
 }
 
 #[cfg(not(feature = "use_io_uring"))]
@@ -219,9 +190,9 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
     let opened = {
         let accept = sender.context.request.headers().get_as_str("Accept-Encoding");
         open_for_sending(pc.path, pc.range, pc.edit_each_chunk.is_none(), accept.as_deref(),
-                         pc.buffer_size_for_reading_from_file_and_writing_to_stream)
+                         pc.buffer_size_for_reading_from_file_and_writing_to_stream).await
     };
-    let opened = match opened {
+    let mut opened = match opened {
         Ok(o) => o,
         Err(e) => return e,
     };
@@ -235,43 +206,39 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
         };
     }
 
-    let mut offset = opened.start as u64;
-    let mut left = opened.len;
-    // a duplicate handle, so `opened` can still be borrowed below
-    let Ok(handle) = opened.file.try_clone() else {
-        return SendingFileResults::ErrorWhileOpeningTheFile;
-    };
-    let file = std::sync::Arc::new(handle);
-
-    // read before writing the head, so a read error leaves the response untouched
-    let first = left.min(FIRST_CHUNK);
-    let Ok(mut buf) = read_chunk(&file, Vec::with_capacity(left.min(CHUNK)), first, offset).await else {
+    if opened.start > 0
+        && opened.file.seek(std::io::SeekFrom::Start(opened.start as u64)).await.is_err()
+    {
         return SendingFileResults::ReadingFileBytesError;
-    };
+    }
+
+    let mut left = opened.len;
+    let mut buf = Vec::with_capacity(left.min(CHUNK));
+    // read before writing the head, so a read error leaves the response untouched
+    if read_chunk(&mut opened.file, &mut buf, left).await.is_err() {
+        return SendingFileResults::ReadingFileBytesError;
+    }
     if let Some(ref mut callback) = pc.edit_each_chunk {
         callback(&mut buf);
     }
     write_file_head(sender, &opened, pc.content_disposition.as_ref());
     sender.extend_write_buffer(b"\r\n");
-    sender.extend_write_buffer(&buf);
+    sender.extend_write_buffer(&buf); // headers and first piece in one write
     if sender.flush().await.is_err() {
         return SendingFileResults::ErrorWhileSendingBytesToClient;
     }
-    offset += buf.len() as u64;
     left -= buf.len();
 
     while left > 0 {
-        buf = match read_chunk(&file, buf, left.min(CHUNK), offset).await {
-            Ok(b) => b,
-            Err(_) => return SendingFileResults::ReadingFileBytesError,
-        };
+        if read_chunk(&mut opened.file, &mut buf, left).await.is_err() {
+            return SendingFileResults::ReadingFileBytesError;
+        }
         if let Some(ref mut callback) = pc.edit_each_chunk {
             callback(&mut buf);
         }
         if sender.write_bytes(&buf).await.is_err() {
             return SendingFileResults::ErrorWhileSendingBytesToClient;
         }
-        offset += buf.len() as u64;
         left -= buf.len();
     }
     SendingFileResults::Success
@@ -285,11 +252,14 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
     let opened = {
         let accept = sender.context.request.headers().get_as_str("Accept-Encoding");
         open_for_sending(pc.path, pc.range, pc.edit_each_chunk.is_none(), accept.as_deref(),
-                         pc.buffer_size_for_reading_from_file_and_writing_to_stream)
+                         pc.buffer_size_for_reading_from_file_and_writing_to_stream).await
     };
     let opened = match opened {
         Ok(o) => o,
         Err(e) => return e,
+    };
+    let Ok(file) = tokio_uring::fs::File::open(&opened.path).await else {
+        return SendingFileResults::ErrorWhileOpeningTheFile;
     };
     write_file_head(sender, &opened, pc.content_disposition.as_ref());
     sender.extend_write_buffer(b"\r\n");
@@ -302,8 +272,7 @@ pub(super) async fn h1<const H: usize, const Q: usize>(
 
     let mut offset = opened.start as u64;
     let mut left = opened.len;
-    let file = tokio_uring::fs::File::from_std(opened.file);
-    let mut buffer = vec![0u8; WRITING_FILES_BUF_LEN.min(left)];
+    let mut buffer = vec![0u8; CHUNK_URING.min(left)];
     while left > 0 {
         let (res, returned) = file.read_at(buffer, offset).await;
         buffer = returned;
@@ -331,9 +300,9 @@ pub(super) async fn h2<const H: usize, const Q: usize>(
     let opened = {
         let accept = sender.context.get_from_headers_as_str("Accept-Encoding");
         open_for_sending(pc.path, pc.range, pc.edit_each_chunk.is_none(), accept.as_deref(),
-                         pc.buffer_size_for_reading_from_file_and_writing_to_stream)
+                         pc.buffer_size_for_reading_from_file_and_writing_to_stream).await
     };
-    let opened = match opened {
+    let mut opened = match opened {
         Ok(o) => o,
         Err(e) => return e,
     };
@@ -346,20 +315,21 @@ pub(super) async fn h2<const H: usize, const Q: usize>(
         };
     }
 
-    let mut offset = opened.start as u64;
+    if opened.start > 0
+        && opened.file.seek(std::io::SeekFrom::Start(opened.start as u64)).await.is_err()
+    {
+        return SendingFileResults::ReadingFileBytesError;
+    }
+
     let mut left = opened.len;
-    let Ok(handle) = opened.file.try_clone() else {
-        return SendingFileResults::ErrorWhileOpeningTheFile;
-    };
-    let file = std::sync::Arc::new(handle);
     let mut head_sent = false;
 
     loop {
-        // h2 takes ownership of each chunk, so keep them small
-        let want = left.min(FIRST_CHUNK * 2);
-        let Ok(mut buf) = read_chunk(&file, Vec::new(), want, offset).await else {
+        // h2 takes ownership of each piece
+        let mut buf = Vec::new();
+        if read_chunk(&mut opened.file, &mut buf, left).await.is_err() {
             return SendingFileResults::ReadingFileBytesError;
-        };
+        }
         if let Some(ref mut callback) = pc.edit_each_chunk {
             callback(&mut buf);
         }
@@ -370,9 +340,8 @@ pub(super) async fn h2<const H: usize, const Q: usize>(
             }
             head_sent = true;
         }
-        offset += buf.len() as u64;
         left -= buf.len();
-        // waits for flow control capacity, so a slow client can't pile up chunks
+        // waits for flow control, so a slow client can't pile up data
         if sender.send_bytes(buf.into(), left == 0).await.is_err() {
             return SendingFileResults::ErrorWhileSendingBytesToClient;
         }
