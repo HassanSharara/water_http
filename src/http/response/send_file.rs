@@ -15,6 +15,7 @@ const CHUNK: usize = 16 * 1024;
 
 struct Opened<'p> {
     file: Arc<std::fs::File>,
+    #[cfg_attr(not(feature = "use_io_uring"), allow(dead_code))]
     path: std::path::PathBuf,
     content_type: Option<&'p str>,
     file_size: usize,

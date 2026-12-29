@@ -245,7 +245,7 @@ pub  fn run_server<
                     {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
-                            .max_blocking_threads(conf.worker_threads_count * 4)
+                            // .max_blocking_threads(conf.worker_threads_count * 4)
                             .build()
                             .unwrap();
                         let local = LocalSet::new();
