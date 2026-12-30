@@ -1,3 +1,4 @@
+#[cfg(feature = "use_io_uring")]
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::Deref;
@@ -26,6 +27,7 @@ use crate::server::Http1Context;
 use crate::server::matcher::Matcher;
 #[cfg(all(not(feature = "use_only_http1"),not(feature = "use_io_uring")))]
 use crate::server::sr_context::{Http2Context};
+#[cfg(feature = "use_io_uring")]
 use crate::util::contains_ignore_ascii_case;
 
 pub enum WaterStream {
@@ -365,6 +367,14 @@ impl  ConnectionStream {
                         }
                     }
                 };
+                if read_size == 0 {
+                    if let Some(wb) = response_buffer_opt.as_mut() {
+                        if !wb.is_empty() {
+                            _ = handle_responding(wb, stream).await;
+                        }
+                    }
+                    break 'main_loop;
+                }
                 let reading_buffer = reading_buffer_opt
                     .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
                 let response_buffer = response_buffer_opt
@@ -373,13 +383,6 @@ impl  ConnectionStream {
                     #[cfg(feature = "debugging")]
                     {
                         debug!("new red data is {:?}",String::from_utf8_lossy(reading_buffer.chunk()));
-                    }
-                    // when connection is closed
-                    if read_size == 0 {
-                        if !response_buffer.is_empty() {
-                            _=handle_responding(response_buffer,stream).await
-                        }
-                        break 'main_loop;
                     }
                     reading_buffer.advance_mut(read_size);
 
@@ -505,15 +508,11 @@ impl  ConnectionStream {
 
                                         #[cfg(not(feature = "never_close_connections"))]
                                         {
-
-
-                                              let connection = context.get_from_headers("Connection").unwrap_or(
-                                                  Cow::Borrowed("")
-                                              );
+                                              let conn_bytes = context.get_from_headers_as_bytes("Connection").unwrap_or(&[]);
 
                                               #[cfg(not(feature = "close_if_not_keep_alive"))]
                                               {
-                                                  if contains_ignore_ascii_case(connection.as_ref(),"Close") {
+                                                  if bytes_contains_ignore_ascii_case(conn_bytes, b"close") {
                                                       if !response_buffer.is_empty() {
                                                           _= flush_and_shutdown_write(response_buffer,stream).await;
                                                       }
@@ -523,7 +522,7 @@ impl  ConnectionStream {
 
                                               #[cfg(feature = "close_if_not_keep_alive")]
                                               {
-                                                  if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
+                                                  if !bytes_contains_ignore_ascii_case(conn_bytes, b"keep-alive") {
                                                       if !response_buffer.is_empty() {
                                                           _= crate::server::connection::handle_responding(response_buffer, stream).await;
                                                       }
@@ -540,9 +539,8 @@ impl  ConnectionStream {
                                         match content_length {
                                             None => {
                                                 #[cfg(feature = "accept_transfer_chunked")]
-                                                if let Some(h) = context.get_from_headers("Transfer-Encoding"){
-                                                    if h.contains("chunked") {
-                                                        drop(h);
+                                                if let Some(h) = context.get_from_headers_as_bytes("Transfer-Encoding"){
+                                                    if bytes_contains_ignore_ascii_case(h, b"chunked") {
                                                         #[cfg(feature = "debugging")]
                                                         {
                                                             debug!("request completed by chunked");
@@ -1185,6 +1183,20 @@ pub (crate) async fn handle_responding<'e,
         conf.default_write_buffer_size,
     );
     Ok(())
+}
+
+#[cfg(not(feature = "use_io_uring"))]
+#[inline(always)]
+fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 #[cfg(not(feature = "use_io_uring"))]

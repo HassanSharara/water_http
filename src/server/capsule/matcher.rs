@@ -136,8 +136,7 @@ H:'static + Send,
         method: &str,
         path: &'a str,
     ) -> Option<(&'a PathHolder<H,SHARED, QS, HS>, Option<HashMap<String,String>>)> {
-        let path = path.trim_matches('/').split("?").next().unwrap();
-        let segment_count = path.split('/').count();
+        let path = path.split_once('?').map_or(path, |(p, _)| p).trim_matches('/');
 
         // 1️⃣ static
         if let Some(holders) = self.static_paths.get(path) {
@@ -147,6 +146,7 @@ H:'static + Send,
                 }
             }
         }
+        let segment_count = path.split('/').count();
 
         // 2️⃣ dynamic
         if let Some(dynamic_vec) = self.dynamic_paths.get(&segment_count) {
@@ -253,7 +253,7 @@ Matcher<H,QS,HS> {
         method: &str,
         path: &'a str,
     ) -> Option<(&'a PathHolder<H, QS, HS>, Option<HashMap<String,String>>)> {
-        let path = path.trim_matches('/').split("?").next().unwrap();
+        let path = path.split_once('?').map_or(path, |(p, _)| p).trim_matches('/');
 
         // 1️⃣ static
         if let Some(holders) = self.static_paths.get(path) {

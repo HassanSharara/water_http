@@ -603,16 +603,33 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
 
     #[inline(always)]
     async fn send_json<JSON: Serialize>(&mut self, value: &JSON) -> serde_json::Result<()> {
-        self.set_header_ef("content-type","application/json");
-        match serde_json::to_vec(value) {
-            Ok(data) => {
-                if self.send_data_as_final_response(ResponseData::Slice(data.as_ref())).await.is_ok() {
-                    return Ok(())
-                }
-                Err(serde_json::Error::custom("fail"))
-            }
-            Err(e) => Err(e)
+        thread_local! {
+            static JSON_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(4096));
         }
+        self.set_header_ef("content-type", "application/json");
+        let serialized = JSON_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            serde_json::to_writer(&mut *buf, value)?;
+            // If `send_data_as_final_response` doesn't `.await` (standard non-`auto_encode_response`),
+            // we could write directly; taking/restoring keeps it safe across any `.await`.
+            Ok::<Vec<u8>, serde_json::Error>(std::mem::take(&mut *buf))
+        })?;
+        let res = self
+            .send_data_as_final_response(ResponseData::Slice(serialized.as_slice()))
+            .await;
+        if serialized.capacity() <= 256 * 1024 {
+            JSON_BUF.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.capacity() < serialized.capacity() {
+                    *slot = serialized;
+                }
+            });
+        }
+        if res.is_ok() {
+            return Ok(());
+        }
+        Err(serde_json::Error::custom("fail"))
     }
 
     #[inline(always)]
