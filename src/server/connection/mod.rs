@@ -304,30 +304,40 @@ impl  ConnectionStream {
                 // hold zero heap buffer memory (critical at 1M connections).
                 let read_size: usize = match stream {
                     HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
-                        if let Some(mut wb) = response_buffer_opt.take() {
+                        if let Some(wb) = response_buffer_opt.as_mut() {
                             if !wb.is_empty() {
-                                if handle_responding(&mut wb, s).await.is_err() {
+                                if handle_responding(wb, s).await.is_err() {
                                     break 'main_loop;
                                 }
                             }
-                            PooledWaterBuffer::recycle(wb, BufType::Write);
                         }
-                        if let Some(rb) = reading_buffer_opt.take() {
-                            PooledWaterBuffer::recycle(rb, BufType::Read);
-                        }
+                        let mut rb = reading_buffer_opt
+                            .take()
+                            .unwrap_or_else(|| PooledWaterBuffer::new(BufType::Read).take_inner());
+                        rb.reset();
+                        let conf = get_server_config();
+                        shrink_if_bloated(
+                            &mut rb,
+                            conf.max_buffer_size_for_cache_reading_buffers,
+                            conf.default_read_buffer_size,
+                        );
                         loop {
-                            let mut rb = PooledWaterBuffer::new(BufType::Read).take_inner();
-                            rb.reset();
                             match s.try_read(rb.chunk_mut()) {
                                 Ok(n) => {
                                     reading_buffer_opt = Some(rb);
                                     break n;
                                 }
                                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    // Recycle both buffers only when actually parking idle.
                                     PooledWaterBuffer::recycle(rb, BufType::Read);
+                                    if let Some(wb) = response_buffer_opt.take() {
+                                        PooledWaterBuffer::recycle(wb, BufType::Write);
+                                    }
                                     if s.readable().await.is_err() {
                                         break 'main_loop;
                                     }
+                                    rb = PooledWaterBuffer::new(BufType::Read).take_inner();
+                                    rb.reset();
                                 }
                                 Err(_) => {
                                     PooledWaterBuffer::recycle(rb, BufType::Read);
