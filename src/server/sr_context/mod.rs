@@ -2156,7 +2156,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
 pub(crate) enum HttpStream {
     #[cfg(all(all(feature = "support_tls", not(feature = "use_io_uring"))))]
-    AsyncSecure(tokio_rustls::server::TlsStream<TcpStream>),
+    AsyncSecure(Box<tokio_rustls::server::TlsStream<TcpStream>>),
     Async(TcpStream),
 }
 
@@ -2170,7 +2170,7 @@ impl HttpStream {
             match self {
                 #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
                 HttpStream::AsyncSecure(s) => {
-                    let stream = Pin::new(s);
+                    let stream = Pin::new(s.as_mut());
                     let mut buf = ReadBuf::new(reading_buffer.chunk_mut());
                     match stream.poll_read(cx, &mut buf) {
                         Poll::Ready(Ok(_)) => {
@@ -2253,7 +2253,7 @@ impl AsyncWrite for HttpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
-            HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_write(cx, buf),
+            HttpStream::AsyncSecure(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             HttpStream::Async(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
@@ -2261,7 +2261,7 @@ impl AsyncWrite for HttpStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
-            HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_flush(cx),
+            HttpStream::AsyncSecure(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             HttpStream::Async(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
@@ -2269,7 +2269,7 @@ impl AsyncWrite for HttpStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
-            HttpStream::AsyncSecure(stream) => Pin::new(stream).poll_shutdown(cx),
+            HttpStream::AsyncSecure(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             HttpStream::Async(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
@@ -2281,7 +2281,7 @@ impl AsyncRead for HttpStream {
         match self.get_mut() {
             #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
             HttpStream::AsyncSecure(stream) => {
-                Pin::new(stream).poll_read(cx, buf)
+                Pin::new(stream.as_mut()).poll_read(cx, buf)
             }
             HttpStream::Async(stream) => {
                 Pin::new(stream).poll_read(cx, buf)

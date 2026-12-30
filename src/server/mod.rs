@@ -435,7 +435,7 @@ async fn run_server_with_address<
                                 acc.accept(stream),
                             ).await {
                                 let connection = ConnectionStream::new(
-                                    WaterStream::TLS(tls_stream), socket_addr);
+                                    WaterStream::TLS(Box::new(tls_stream)), socket_addr);
                                 #[cfg(feature = "thread_shared_struct")]
                                 serve_connection(connection, controller, shared_struct, matcher).await;
 

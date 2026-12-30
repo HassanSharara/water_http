@@ -30,7 +30,7 @@ use crate::util::contains_ignore_ascii_case;
 
 pub enum WaterStream {
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
-    TLS(TlsStream<TcpStream>),
+    TLS(Box<TlsStream<TcpStream>>),
 
     #[cfg(feature = "use_io_uring")]
     TOStream(tokio_uring::net::TcpStream),
@@ -278,41 +278,92 @@ impl  ConnectionStream {
     ){
 
         use crate::server::io::buf::{PooledWaterBuffer,PooledBufferType as BufType};
+        #[cfg(feature = "use_io_uring")]
         let mut er_pool = PooledWaterBuffer::new(BufType::Body);
-        let mut rb_pool = PooledWaterBuffer::new(BufType::Read);
-        let mut wb_pool = PooledWaterBuffer::new(BufType::Write);
+        #[cfg(feature = "use_io_uring")]
         let er  = er_pool.take_inner();
+        #[cfg(feature = "use_io_uring")]
+        let mut rb_pool = PooledWaterBuffer::new(BufType::Read);
+        #[cfg(feature = "use_io_uring")]
+        let mut wb_pool = PooledWaterBuffer::new(BufType::Write);
+        #[cfg(feature = "use_io_uring")]
         let rb  = rb_pool.take_inner();
+        #[cfg(feature = "use_io_uring")]
         let wb  = wb_pool.take_inner();
         #[cfg(not(feature = "use_io_uring"))]
         {
             use futures::FutureExt;
 
-            let mut each_request_body_reading_buffer =
-                BodyReadingBuffer::new(er);
-            let mut reading_buffer = rb;
-            let mut response_buffer = wb;
-
+            let mut each_request_body_reading_buffer = BodyReadingBuffer::empty();
+            let mut reading_buffer_opt: Option<BytesMut> = None;
+            let mut response_buffer_opt: Option<BytesMut> = None;
 
             'main_loop: loop {
-                reserve_buf(&mut reading_buffer);
-
-                let read_size: usize = match stream.poll_read(&mut reading_buffer).now_or_never() {
-                    None => {
-                        if !response_buffer.is_empty() {
-                            if handle_responding(&mut response_buffer, stream).await.is_err() {
-                                break 'main_loop;
+                // On plaintext idle connections, release read/write buffers back to the
+                // thread-local pool while parked in `readable().await`, so idle sockets
+                // hold zero heap buffer memory (critical at 1M connections).
+                let read_size: usize = match stream {
+                    HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
+                        if let Some(mut wb) = response_buffer_opt.take() {
+                            if !wb.is_empty() {
+                                if handle_responding(&mut wb, s).await.is_err() {
+                                    break 'main_loop;
+                                }
+                            }
+                            PooledWaterBuffer::recycle(wb, BufType::Write);
+                        }
+                        if let Some(rb) = reading_buffer_opt.take() {
+                            PooledWaterBuffer::recycle(rb, BufType::Read);
+                        }
+                        loop {
+                            let mut rb = PooledWaterBuffer::new(BufType::Read).take_inner();
+                            rb.reset();
+                            match s.try_read(rb.chunk_mut()) {
+                                Ok(n) => {
+                                    reading_buffer_opt = Some(rb);
+                                    break n;
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    PooledWaterBuffer::recycle(rb, BufType::Read);
+                                    if s.readable().await.is_err() {
+                                        break 'main_loop;
+                                    }
+                                }
+                                Err(_) => {
+                                    PooledWaterBuffer::recycle(rb, BufType::Read);
+                                    break 'main_loop;
+                                }
                             }
                         }
-                        match stream.read(&mut reading_buffer).await {
-                            Ok(n)  => n,
-                            _ => break 'main_loop, // Connection closed or error
+                    }
+                    _ => {
+                        let reading_buffer = reading_buffer_opt
+                            .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
+                        reserve_buf(reading_buffer);
+                        match stream.poll_read(reading_buffer).now_or_never() {
+                            None => {
+                                if let Some(wb) = response_buffer_opt.as_mut() {
+                                    if !wb.is_empty() {
+                                        if handle_responding(wb, stream).await.is_err() {
+                                            break 'main_loop;
+                                        }
+                                    }
+                                }
+                                match stream.read(reading_buffer).await {
+                                    Ok(n)  => n,
+                                    _ => break 'main_loop, // Connection closed or error
+                                }
+                            }
+                            // Case B: Data was already sitting in the OS buffer
+                            Some(Ok(n)) => n,
+                            Some(Err(_)) => break 'main_loop,
                         }
                     }
-                    // Case B: Data was already sitting in the OS buffer
-                    Some(Ok(n)) => n,
-                    Some(Err(_)) => break 'main_loop,
                 };
+                let reading_buffer = reading_buffer_opt
+                    .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
+                let response_buffer = response_buffer_opt
+                    .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Write).take_inner());
                 {
                     #[cfg(feature = "debugging")]
                     {
@@ -321,7 +372,7 @@ impl  ConnectionStream {
                     // when connection is closed
                     if read_size == 0 {
                         if !response_buffer.is_empty() {
-                            _=handle_responding(&mut response_buffer,stream).await
+                            _=handle_responding(response_buffer,stream).await
                         }
                         break 'main_loop;
                     }
@@ -332,7 +383,7 @@ impl  ConnectionStream {
 
                     loop {
                         if response_buffer.len() >= 16 * 1024 {
-                            if handle_responding(&mut response_buffer, stream).await.is_err() {
+                            if handle_responding(response_buffer, stream).await.is_err() {
                                 break 'main_loop;
                             }
                         }
@@ -373,7 +424,7 @@ impl  ConnectionStream {
                                     if *cl + total_request_size  >  config {
                                         let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                                         response_buffer.extend_from_slice(response);
-                                        flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                        flush_and_shutdown_write(response_buffer, stream).await;
                                         break 'main_loop;
                                     }
                                 }
@@ -381,7 +432,7 @@ impl  ConnectionStream {
 
                                 if !request.headers().has_host {
                                     response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                    flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                    flush_and_shutdown_write(response_buffer, stream).await;
                                     break 'main_loop;
                                 }
 
@@ -391,7 +442,7 @@ impl  ConnectionStream {
                                         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
                                     {
                                         response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                        if handle_responding(&mut response_buffer, stream).await.is_err() {
+                                        if handle_responding(response_buffer, stream).await.is_err() {
                                             break 'main_loop;
                                         }
                                     }
@@ -403,7 +454,7 @@ impl  ConnectionStream {
                                 #[cfg(feature = "thread_shared_struct")]
                                     let mut context = HttpContext::<Holder,SHARED, HS, QS>::new(
                                     Protocol::Http1(Http1Context::new(stream,
-                                                                      &mut response_buffer,
+                                                                      response_buffer,
                                                                       &mut each_request_body_reading_buffer,
                                                                       left_bytes,
                                                                       request)),
@@ -414,7 +465,7 @@ impl  ConnectionStream {
                                     let mut context = HttpContext::<Holder, HS, QS>::new(
                                     Protocol::Http1(Http1Context::new(
                                         stream,
-                                        &mut response_buffer,
+                                        response_buffer,
                                         &mut each_request_body_reading_buffer,
                                         left_bytes,
                                         request
@@ -459,7 +510,7 @@ impl  ConnectionStream {
                                               {
                                                   if contains_ignore_ascii_case(connection.as_ref(),"Close") {
                                                       if !response_buffer.is_empty() {
-                                                          _= flush_and_shutdown_write(&mut response_buffer,stream).await;
+                                                          _= flush_and_shutdown_write(response_buffer,stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -469,7 +520,7 @@ impl  ConnectionStream {
                                               {
                                                   if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
                                                       if !response_buffer.is_empty() {
-                                                          _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+                                                          _= crate::server::connection::handle_responding(response_buffer, stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -606,7 +657,7 @@ impl  ConnectionStream {
                                                         reading_buffer.reset();
                                                     }
                                                     if reading_buffer.mut_len() == 0 {
-                                                        reserve_buf(&mut reading_buffer);
+                                                        reserve_buf(reading_buffer);
                                                     }
 
                                                     let r = match stream {
@@ -654,7 +705,7 @@ impl  ConnectionStream {
                                 }
                                 if reading_buffer.len() > 64 * 1024 {
                                     response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                    flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                    flush_and_shutdown_write(response_buffer, stream).await;
                                     break 'main_loop;
                                 }
                                 continue 'main_loop;
@@ -668,23 +719,27 @@ impl  ConnectionStream {
                                   );
                                 }
                                 response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                flush_and_shutdown_write(response_buffer, stream).await;
                                 break 'main_loop
                             }
                         }
                     }
 
                     if   !response_buffer.is_empty() {
-                        if  handle_responding(&mut response_buffer,stream).await.is_err() {
+                        if  handle_responding(response_buffer,stream).await.is_err() {
                             break 'main_loop;
                         }
                     }
                     continue 'main_loop;
                 }
             }
-            PooledWaterBuffer::recycle(each_request_body_reading_buffer.buffer,BufType::Body);
-            PooledWaterBuffer::recycle(reading_buffer,BufType::Read);
-            PooledWaterBuffer::recycle(response_buffer,BufType::Write);
+            each_request_body_reading_buffer.clear();
+            if let Some(rb) = reading_buffer_opt.take() {
+                PooledWaterBuffer::recycle(rb, BufType::Read);
+            }
+            if let Some(wb) = response_buffer_opt.take() {
+                PooledWaterBuffer::recycle(wb, BufType::Write);
+            }
         }
 
 
@@ -1161,7 +1216,10 @@ pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
 
 #[derive(Debug)]
 pub (crate) struct BodyReadingBuffer {
+    #[cfg(feature = "use_io_uring")]
     buffer:BytesMut,
+    #[cfg(not(feature = "use_io_uring"))]
+    buffer:Option<BytesMut>,
     pub (crate ) bytes_red_by_buffer:usize,
     pub (crate ) extended_bytes:usize,
     pub (crate ) advanced_bytes:usize,
@@ -1169,12 +1227,29 @@ pub (crate) struct BodyReadingBuffer {
 
 
 impl BodyReadingBuffer {
+    #[cfg(not(feature = "use_io_uring"))]
+    #[inline(always)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            buffer: None,
+            bytes_red_by_buffer: 0,
+            extended_bytes: 0,
+            advanced_bytes: 0,
+        }
+    }
 
-
-
+    #[cfg(not(feature = "use_io_uring"))]
+    #[inline(always)]
+    fn buf_mut(&mut self) -> &mut BytesMut {
+        use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
+        self.buffer.get_or_insert_with(|| PooledWaterBuffer::new(BufType::Body).take_inner())
+    }
 
     pub (crate) fn reserve(&mut self,len:usize){
+        #[cfg(feature = "use_io_uring")]
         self.buffer.reserve(len);
+        #[cfg(not(feature = "use_io_uring"))]
+        self.buf_mut().reserve(len);
     }
 
     pub (crate) fn default_reserve(&mut self){
@@ -1182,16 +1257,14 @@ impl BodyReadingBuffer {
             .max( 1024);
         self.reserve(l);
     }
-    // #[inline(always)]
-    // pub (crate) fn capacity(&self) -> usize {
-    //     self.buffer.cap()
-    // }
-
 
     #[inline(always)]
     pub (crate) fn new(buffer:BytesMut)->Self{
         Self {
+            #[cfg(feature = "use_io_uring")]
             buffer,
+            #[cfg(not(feature = "use_io_uring"))]
+            buffer: Some(buffer),
             bytes_red_by_buffer:0,
             extended_bytes:0,
             advanced_bytes:0
@@ -1201,17 +1274,14 @@ impl BodyReadingBuffer {
 
     #[inline(always)]
     pub (crate) fn clear(&mut self){
+        #[cfg(feature = "use_io_uring")]
         self.buffer.clear();
         #[cfg(not(feature = "use_io_uring"))]
-        {
-            let conf = crate::server::get_server_config();
-            shrink_if_bloated(
-                &mut self.buffer,
-                conf.max_buffer_size_for_cache_body_buffers,
-                conf.default_body_buffer_size,
-            );
+        if let Some(mut buf) = self.buffer.take() {
+            use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
+            buf.clear();
+            PooledWaterBuffer::recycle(buf, BufType::Body);
         }
-        // println!("buffer info {} {} {}",self.extended_bytes,self.bytes_red_by_buffer,self.advanced_bytes);
         self.extended_bytes = 0;
         self.bytes_red_by_buffer = 0;
         self.advanced_bytes = 0;
@@ -1220,7 +1290,10 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) fn extend_from_slice(&mut self,slice:&[u8]) {
         self.extended_bytes += slice.len();
+        #[cfg(feature = "use_io_uring")]
         self.buffer.extend_from_slice(slice);
+        #[cfg(not(feature = "use_io_uring"))]
+        self.buf_mut().extend_from_slice(slice);
     }
 
 
@@ -1257,12 +1330,12 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) async fn read_buf<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream) ->  tokio::io::Result<usize>
        {
-        // reserve_buf(&mut self.buffer);
-        let res =  stream.read_buf(&mut self.buffer).await;
+        let buf = self.buf_mut();
+        let res =  stream.read_buf(buf).await;
         if let Ok(s) = res {
             #[cfg(feature = "debugging")]
             {
-                debug!("the red data from buffer is {} {} ",self.buffer.len(),String::from_utf8_lossy(&self.buffer))
+                debug!("the red data from buffer is {} {} ", self.len(), String::from_utf8_lossy(self.chunk()))
             }
             self.bytes_red_by_buffer +=s;
         }
@@ -1274,12 +1347,12 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) async fn read_len<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream,t:u64) ->  tokio::io::Result<usize>
        {
-        // reserve_buf(&mut self.buffer);
-        let res =  stream.take(t).read_buf(&mut self.buffer).await;
+        let buf = self.buf_mut();
+        let res =  stream.take(t).read_buf(buf).await;
         if let Ok(s) = res {
             #[cfg(feature = "debugging")]
             {
-                debug!("the red data from buffer is {} {} ",self.buffer.len(),String::from_utf8_lossy(&self.buffer))
+                debug!("the red data from buffer is {} {} ", self.len(), String::from_utf8_lossy(self.chunk()))
             }
             self.bytes_red_by_buffer +=s;
         }
@@ -1310,7 +1383,10 @@ async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut H
 impl AsRef<[u8]> for  BodyReadingBuffer {
     #[inline(always)]
     fn as_ref(&self) -> &[u8] {
-        self.buffer.as_ref()
+        #[cfg(feature = "use_io_uring")]
+        { self.buffer.as_ref() }
+        #[cfg(not(feature = "use_io_uring"))]
+        { self.buffer.as_ref().map_or(&[], |b| b.as_ref()) }
     }
 }
 
@@ -1328,20 +1404,31 @@ impl Buf for BodyReadingBuffer {
     #[inline(always)]
 
     fn remaining(&self) -> usize {
-        self.buffer.remaining()
+        #[cfg(feature = "use_io_uring")]
+        { self.buffer.remaining() }
+        #[cfg(not(feature = "use_io_uring"))]
+        { self.buffer.as_ref().map_or(0, |b| b.remaining()) }
     }
 
     #[inline(always)]
 
     fn chunk(&self) -> &[u8] {
-        self.buffer.chunk()
+        #[cfg(feature = "use_io_uring")]
+        { self.buffer.chunk() }
+        #[cfg(not(feature = "use_io_uring"))]
+        { self.buffer.as_ref().map_or(&[], |b| b.chunk()) }
     }
 
     #[inline(always)]
 
     fn advance(&mut self, cnt: usize) {
         self.advanced_bytes +=cnt;
-        self.buffer.advance(cnt)
+        #[cfg(feature = "use_io_uring")]
+        self.buffer.advance(cnt);
+        #[cfg(not(feature = "use_io_uring"))]
+        if let Some(buf) = self.buffer.as_mut() {
+            buf.advance(cnt);
+        }
     }
 }
 
