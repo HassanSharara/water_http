@@ -219,6 +219,7 @@ impl FormDataAll {
 
     /// Appends incoming field data chunks efficiently using zero-copy byte buffering.
     pub(crate) fn push(&mut self, field: &MultiPartFormDataField, data: &[u8]) {
+        const MAX_FORM_FIELDS: usize = 1024;
         if let Some(name) = field.content_disposition_name() {
             if let Some(target) = self.get_mut(name.as_ref()) {
                 // Efficiently extend using BytesMut to avoid redundant Vec reallocation
@@ -228,6 +229,9 @@ impl FormDataAll {
                 target.data = buffer.freeze();
                 return;
             }
+        }
+        if self.fields.len() >= MAX_FORM_FIELDS {
+            return;
         }
         self.fields.push(HeapFormField::from(field, data));
     }

@@ -56,6 +56,8 @@ impl DynamicBodyMapTrait for HeapXWWWFormUrlEncoded {
     }
 }
 
+const MAX_FORM_FIELDS: usize = 1024;
+
 impl<'a> DynamicBodyMapTrait for XWWWFormUrlEncoded<'a> {
     fn get_as_bytes(&self, key: &str) -> Option<&[u8]> {
         self.get_as_bytes_ref(key)
@@ -66,8 +68,8 @@ impl<'a> DynamicBodyMapTrait for XWWWFormUrlEncoded<'a> {
     }
 
     fn all(&self) -> HashMap<String, Bytes> {
-        let mut map = HashMap::new();
-        for &(key, value) in &self.data {
+        let mut map = HashMap::with_capacity(self.data.len().min(MAX_FORM_FIELDS));
+        for &(key, value) in self.data.iter().take(MAX_FORM_FIELDS) {
             map.insert(String::from_utf8_lossy(key).to_string(), Bytes::copy_from_slice(value));
         }
         map
@@ -107,6 +109,9 @@ impl<'a> XWWWFormUrlEncoded<'a> {
         let mut cursor = 0_usize;
 
         for (index, &byte) in payload.iter().enumerate() {
+            if data.len() >= MAX_FORM_FIELDS {
+                return XWWWFormUrlEncoded { data };
+            }
             match key {
                 None => {
                     if byte == b'=' {
@@ -124,7 +129,9 @@ impl<'a> XWWWFormUrlEncoded<'a> {
             }
         }
         if let Some(k) = key {
-            data.push((k, &payload[cursor..]));
+            if data.len() < MAX_FORM_FIELDS {
+                data.push((k, &payload[cursor..]));
+            }
         }
         XWWWFormUrlEncoded { data }
     }

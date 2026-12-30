@@ -449,7 +449,45 @@ fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
 // ======================================================================
 
 /// default limit for decoded output (protection against decompression bombs)
-const DEFAULT_MAX_DECODED_SIZE: usize = 256 * 1024 * 1024;
+const DEFAULT_MAX_DECODED_SIZE: usize = 4 * 1024 * 1024;
+/// cap concurrent in-flight decodes so many simultaneous bombs cannot exhaust RAM
+const MAX_CONCURRENT_DECODES: usize = 16;
+
+static INFLIGHT_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DecodeGuard;
+
+impl DecodeGuard {
+    fn acquire() -> Option<Self> {
+        let mut cur = INFLIGHT_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur >= MAX_CONCURRENT_DECODES {
+                return None;
+            }
+            match INFLIGHT_DECODES.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        INFLIGHT_DECODES.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadLimitErr {
+    TooLarge,
+    Invalid,
+}
 
 /// for decoding data that was encoded with one of the supported algorithms
 ///
@@ -515,6 +553,7 @@ impl<'a> ContentDecoder<'a> {
     /// returns [None] when no known algorithm was found, the data is corrupt,
     /// or the output is bigger than the max size
     pub fn decode(&self) -> Option<Vec<u8>> {
+        let _guard = DecodeGuard::acquire()?;
         match self.content_encoding {
             EncodingLogic::Zstd => zstd_decode(self.data, self.max_size),
             EncodingLogic::Brotli => brotli_decode(self.data, self.max_size),
@@ -531,34 +570,38 @@ impl<'a> ContentDecoder<'a> {
 }
 
 /// reads everything from the reader but fails if more than `max` bytes are produced
-fn read_limited<R: Read>(reader: R, max: usize) -> Option<Vec<u8>> {
+fn read_limited<R: Read>(reader: R, max: usize) -> Result<Vec<u8>, ReadLimitErr> {
     let mut out = Vec::new();
     let mut limited = reader.take(max as u64 + 1);
-    if limited.read_to_end(&mut out).is_err() { return None }
-    if out.len() > max { return None }
-    Some(out)
+    if limited.read_to_end(&mut out).is_err() { return Err(ReadLimitErr::Invalid) }
+    if out.len() > max { return Err(ReadLimitErr::TooLarge) }
+    Ok(out)
 }
 
 fn gzip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(flate2::read::GzDecoder::new(data), max)
+    read_limited(flate2::read::GzDecoder::new(data), max).ok()
 }
 /// accepts zlib-wrapped deflate (what HTTP specifies) and raw deflate (what [deflate_encode] makes)
 fn deflate_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(flate2::read::ZlibDecoder::new(data), max)
-        .or_else(|| read_limited(flate2::read::DeflateDecoder::new(data), max))
+    match read_limited(flate2::read::ZlibDecoder::new(data), max) {
+        Ok(out) => Some(out),
+        // Do not retry raw deflate when zlib already blew past the size cap
+        Err(ReadLimitErr::TooLarge) => None,
+        Err(ReadLimitErr::Invalid) => read_limited(flate2::read::DeflateDecoder::new(data), max).ok(),
+    }
 }
 fn zstd_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(zstd::stream::read::Decoder::new(data).ok()?, max)
+    read_limited(zstd::stream::read::Decoder::new(data).ok()?, max).ok()
 }
 fn brotli_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(brotli::Decompressor::new(data, 4096), max)
+    read_limited(brotli::Decompressor::new(data, 4096), max).ok()
 }
 fn snappy_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(snap::read::FrameDecoder::new(data), max)
+    read_limited(snap::read::FrameDecoder::new(data), max).ok()
 }
 fn lz4_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(lz4::Decoder::new(data).ok()?, max)
+    read_limited(lz4::Decoder::new(data).ok()?, max).ok()
 }
 fn b2zip_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    read_limited(bzip2::read::BzDecoder::new(data), max)
+    read_limited(bzip2::read::BzDecoder::new(data), max).ok()
 }

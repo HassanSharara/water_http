@@ -77,6 +77,12 @@ impl<'a> MultipartData<'a> {
         &mut self,
         mut callback: impl for<'f> FnMut(&'f MultiPartFormDataField<'f>, &'f [u8], bool) -> FieldCallBackResult<'f>,
     ) -> Result<(), ()> {
+        const MAX_MULTIPART_FIELDS: usize = 1024;
+        const MAX_PART_HEADER: usize = 16 * 1024;
+        if self.content_length > get_server_config().max_request_size {
+            return Err(());
+        }
+        let mut field_count: usize = 0;
         let mut field: Option<MultiPartFormDataField<'_>> = None;
         let boundary: &[u8] = &self.boundary_delimiter;
 
@@ -114,9 +120,16 @@ impl<'a> MultipartData<'a> {
                             }
 
                             if let Some(f_field) = MultiPartFormDataField::new(h1.left_bytes) {
+                                field_count += 1;
+                                if field_count > MAX_MULTIPART_FIELDS || f_field.field_header_length > MAX_PART_HEADER {
+                                    return Err(());
+                                }
                                 h1.left_bytes = &h1.left_bytes[f_field.field_header_length..];
                                 field = Some(f_field);
                             } else {
+                                if self.reading_buffer.len() + h1.left_bytes.len() > MAX_PART_HEADER {
+                                    return Err(());
+                                }
                                 self.reading_buffer.extend_from_slice(h1.left_bytes);
                                 h1.left_bytes = &[];
                                 continue;
@@ -157,8 +170,9 @@ impl<'a> MultipartData<'a> {
                                     self.reading_buffer.extend_from_slice(&h1.left_bytes[index..]);
                                     h1.left_bytes = &[];
                                     self.reading_buffer.default_reserve();
-                                    if self.reading_buffer.read_buf(h1.stream).await.is_err() {
-                                        return Err(());
+                                    match self.reading_buffer.read_buf(h1.stream).await {
+                                        Ok(0) | Err(_) => return Err(()),
+                                        Ok(_) => {}
                                     }
                                     continue;
                                 }
@@ -228,6 +242,9 @@ impl<'a> MultipartData<'a> {
         let boundary: &[u8] = &self.boundary_delimiter;
         let boundary_length = boundary.len();
         let mut field_bytes = Vec::<u8>::with_capacity(2500);
+        const MAX_MULTIPART_FIELDS: usize = 1024;
+        const MAX_PART_HEADER: usize = 16 * 1024;
+        let mut field_count: usize = 0;
 
         let h1 = match &mut self.stream_holder {
             MultipartStreamHolder::H1(h1) => h1,
@@ -243,9 +260,8 @@ impl<'a> MultipartData<'a> {
                 if !have_enough {
                     self.reading_buffer.default_reserve();
                     match self.reading_buffer.read_buf(h1.stream).await {
-                        Ok(_) => {
-                        }
-                        Err(_) => { return Err(())}
+                        Ok(0) | Err(_) => return Err(()),
+                        Ok(_) => {}
                     }
                 }
             // If we already believe we've read the full content length,
@@ -282,15 +298,19 @@ impl<'a> MultipartData<'a> {
                     }
 
                     if let Some(r_field) = MultiPartFormDataField::new(chunk) {
+                        field_count += 1;
+                        if field_count > MAX_MULTIPART_FIELDS || r_field.field_header_length > MAX_PART_HEADER {
+                            return Err(());
+                        }
                         field_bytes.clear();
                         field_bytes.extend_from_slice(&chunk[..r_field.field_header_length]);
                         field = Some(MultiPartFormDataField::new(&field_bytes).unwrap());
                         self.reading_buffer.advance(r_field.field_header_length);
                         continue;
-                    } else if have_enough {
+                    } else if have_enough || chunk.len() > MAX_PART_HEADER {
                         // No full header available and nothing more will
-                        // arrive -- avoid looping forever.
-                        return Ok(());
+                        // arrive (or header exceeded cap) -- avoid looping forever.
+                        return if have_enough { Ok(()) } else { Err(()) };
                     }
                 }
                 Some(r_field) => {
@@ -360,6 +380,9 @@ impl<'a> MultipartData<'a> {
         let boundary: &[u8] = &self.boundary_delimiter;
         let boundary_length = boundary.len();
         let mut field_bytes = Vec::<u8>::with_capacity(2500);
+        const MAX_MULTIPART_FIELDS: usize = 1024;
+        const MAX_PART_HEADER: usize = 16 * 1024;
+        let mut field_count: usize = 0;
 
         let h2 = match &mut self.stream_holder {
             MultipartStreamHolder::H1(_) => return Err(()),
@@ -403,6 +426,10 @@ impl<'a> MultipartData<'a> {
 
                         if let Some(r_field) = MultiPartFormDataField::new(chunk) {
                             let header_length = r_field.field_header_length;
+                            field_count += 1;
+                            if field_count > MAX_MULTIPART_FIELDS || header_length > MAX_PART_HEADER {
+                                return Err(());
+                            }
 
                             field_bytes.clear();
                             field_bytes.extend_from_slice(&chunk[..header_length]);
@@ -411,6 +438,8 @@ impl<'a> MultipartData<'a> {
                             self.reading_buffer.advance(header_length);
                             self.reading_buffer.bytes_red_by_buffer += header_length;
                             continue;
+                        } else if chunk.len() > MAX_PART_HEADER {
+                            return Err(());
                         }
                     }
                     Some(r_field) => {
