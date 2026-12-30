@@ -449,16 +449,16 @@ fn b2zip_encode(data:&[u8])->Option<Vec<u8>>{
 // ======================================================================
 
 /// default limit for decoded output (protection against decompression bombs)
-const DEFAULT_MAX_DECODED_SIZE: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_DECODED_SIZE: usize = 4 * 1024 * 1024;
 /// cap concurrent in-flight decodes so many simultaneous bombs cannot exhaust RAM
 const MAX_CONCURRENT_DECODES: usize = 16;
 
 static INFLIGHT_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-struct DecodeGuard;
+pub(crate) struct DecodeGuard;
 
 impl DecodeGuard {
-    fn acquire() -> Option<Self> {
+    pub(crate) fn acquire() -> Option<Self> {
         let mut cur = INFLIGHT_DECODES.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             if cur >= MAX_CONCURRENT_DECODES {
@@ -549,11 +549,8 @@ impl<'a> ContentDecoder<'a> {
 
 
 
-    /// decodes the bytes with the algorithm found in the header
-    /// returns [None] when no known algorithm was found, the data is corrupt,
-    /// or the output is bigger than the max size
-    pub fn decode(&self) -> Option<Vec<u8>> {
-        let _guard = DecodeGuard::acquire()?;
+    /// decodes the bytes when the caller already holds a [`DecodeGuard`]
+    pub(crate) fn decode_guarded(&self) -> Option<Vec<u8>> {
         match self.content_encoding {
             EncodingLogic::Zstd => zstd_decode(self.data, self.max_size),
             EncodingLogic::Brotli => brotli_decode(self.data, self.max_size),
@@ -564,6 +561,14 @@ impl<'a> ContentDecoder<'a> {
             EncodingLogic::Snappy => snappy_decode(self.data, self.max_size),
             _ => None,
         }
+    }
+
+    /// decodes the bytes with the algorithm found in the header
+    /// returns [None] when no known algorithm was found, the data is corrupt,
+    /// or the output is bigger than the max size
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        let _guard = DecodeGuard::acquire()?;
+        self.decode_guarded()
     }
 
 

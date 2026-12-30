@@ -54,7 +54,7 @@ use water_http_utils::request::headers::HeaderValue;
 use water_http_utils::request::HttpMethod;
 use crate::server::encoding::{ContentDecoder};
 pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
-use crate::server::sr_context::context_accessories::HeaderInterceptorFunction;
+use crate::server::sr_context::context_accessories::{BodyBudget, HeaderInterceptorFunction};
 #[cfg(feature = "accept_transfer_chunked")]
 use crate::util::contains_ignore_ascii_case;
 
@@ -338,6 +338,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                 if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
                     return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
                 }
+                let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
@@ -347,17 +348,22 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                             if full_bytes.len().saturating_add(data.len()) > max_body {
                                 return Err(());
                             }
+                            if !local_budget.try_reserve(data.len()) {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
                     if handling_chunk.is_err() { return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)); }
+                    self.context_accessories.body_budget.absorb(local_budget);
                     self.body_bytes_holder = Some(full_bytes);
                     return Ok(self.body_bytes_holder.as_ref());
                 }
             }
         }
 
+        let mut local_budget = BodyBudget::new();
         let mut getter = self.getter();
 
 
@@ -373,10 +379,14 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                             if bytes.len().saturating_add(c.len()) > max_body {
                                 return Err(());
                             }
+                            if !local_budget.try_reserve(c.len()) {
+                                return Err(());
+                            }
                             bytes.extend_from_slice(c);
                             return Ok(());
                         }
                     ).await {
+                        self.context_accessories.body_budget.absorb(local_budget);
                         self.body_bytes_holder = Some(bytes);
                         return Ok(self.body_bytes_holder.as_ref());
                     }
@@ -388,7 +398,12 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     {
                         tracing::debug!("binary body bytes [] {:?}",String::from_utf8_lossy(body_bytes));
                     }
-                    self.body_bytes_holder = Some(body_bytes.to_vec());
+                    if body_bytes.len() > 4096 && !local_budget.try_reserve(body_bytes.len()) {
+                        return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
+                    }
+                    let owned = body_bytes.to_vec();
+                    self.context_accessories.body_budget.absorb(local_budget);
+                    self.body_bytes_holder = Some(owned);
 
                     return Ok(self.body_bytes_holder.as_ref());
                 }
@@ -433,17 +448,25 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                 if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
                     return bad();
                 }
+                let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
                     = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
                         |_chunk, data| {
+                            if full_bytes.len().saturating_add(data.len()) > max_body {
+                                return Err(());
+                            }
+                            if !local_budget.try_reserve(data.len()) {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
                     if handling_chunk.is_err() { return bad(); }
+                    self.context_accessories.body_budget.absorb(local_budget);
                     self.body_bytes_holder = Some(full_bytes);
                     return Some(Ok(self.body_bytes_holder.as_ref().unwrap()));
                 }
@@ -464,6 +487,9 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     // Fast path: the whole body is already here, so no copy is needed.
                     if left_bytes.len() >= content_length {
                         return Some(Ok(&left_bytes[..content_length]));
+                    }
+                    if content_length > 4096 && !self.context_accessories.body_budget.try_reserve(content_length) {
+                        return bad();
                     }
                     // Keep the part we have, with room for the rest.
                     bf.reserve(content_length);
@@ -494,6 +520,9 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                         let Ok(chunk) = chunk else { return bad(); };
                         // Check the size before appending.
                         if data.len() + chunk.len() > max_body {
+                            return bad();
+                        }
+                        if !self.context_accessories.body_budget.try_reserve(chunk.len()) {
                             return bad();
                         }
                         data.extend_from_slice(&chunk);
@@ -537,6 +566,17 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         let logic = self.get_from_headers("Content-Encoding")
             .and_then(|c| ContentDecoder::detect(c.as_ref()));
 
+        // Acquire the decode slot and reject oversized compressed bodies BEFORE buffering.
+        let _decode_guard = if logic.is_some() {
+            if self.content_length().is_some_and(|&cl| cl > crate::server::encoding::DEFAULT_MAX_DECODED_SIZE) {
+                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
+            }
+            Some(crate::server::encoding::DecodeGuard::acquire()
+                .ok_or(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))?)
+        } else {
+            None
+        };
+
         let data = match self.get_body_full_bytes().await? {
             None => return Ok(None),
             Some(d) => d,
@@ -545,7 +585,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         match logic {
             // not encoded (or unknown algorithm): hand back the original bytes
             None => Ok(Some(Cow::Borrowed(data.as_slice()))),
-            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+            Some(logic) => match ContentDecoder::new(data, logic).decode_guarded() {
                 Some(decoded) => Ok(Some(Cow::Owned(decoded))),
                 None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
             },
@@ -1268,6 +1308,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                 if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
                     return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
                 }
+                let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
@@ -1277,17 +1318,22 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                             if full_bytes.len().saturating_add(data.len()) > max_body {
                                 return Err(());
                             }
+                            if !local_budget.try_reserve(data.len()) {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
                     if handling_chunk.is_err() { return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)); }
+                    self.context_accessories.body_budget.absorb(local_budget);
                     self.body_bytes_holder = Some(full_bytes);
                     return Ok(self.body_bytes_holder.as_ref());
                 }
             }
         }
 
+        let mut local_budget = BodyBudget::new();
         let mut getter = self.getter();
 
 
@@ -1303,10 +1349,14 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                             if bytes.len().saturating_add(c.len()) > max_body {
                                 return Err(());
                             }
+                            if !local_budget.try_reserve(c.len()) {
+                                return Err(());
+                            }
                             bytes.extend_from_slice(c);
                             return Ok(());
                         }
                     ).await {
+                        self.context_accessories.body_budget.absorb(local_budget);
                         self.body_bytes_holder = Some(bytes);
                         return Ok(self.body_bytes_holder.as_ref());
                     }
@@ -1318,7 +1368,12 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     {
                         tracing::debug!("binary body bytes [] {:?}",String::from_utf8_lossy(body_bytes));
                     }
-                    self.body_bytes_holder = Some(body_bytes.to_vec());
+                    if body_bytes.len() > 4096 && !local_budget.try_reserve(body_bytes.len()) {
+                        return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
+                    }
+                    let owned = body_bytes.to_vec();
+                    self.context_accessories.body_budget.absorb(local_budget);
+                    self.body_bytes_holder = Some(owned);
 
                     return Ok(self.body_bytes_holder.as_ref());
                 }
@@ -1363,17 +1418,25 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                 if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
                     return bad();
                 }
+                let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
                 if let Chunked(IBodyChunks::Chunked(mut chunk_reader))
                     = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
                         |_chunk, data| {
+                            if full_bytes.len().saturating_add(data.len()) > max_body {
+                                return Err(());
+                            }
+                            if !local_budget.try_reserve(data.len()) {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
                     ).await;
                     if handling_chunk.is_err() { return bad(); }
+                    self.context_accessories.body_budget.absorb(local_budget);
                     self.body_bytes_holder = Some(full_bytes);
                     return Some(Ok(self.body_bytes_holder.as_ref().unwrap()));
                 }
@@ -1394,6 +1457,9 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     // Fast path: the whole body is already here, so no copy is needed.
                     if left_bytes.len() >= content_length {
                         return Some(Ok(&left_bytes[..content_length]));
+                    }
+                    if content_length > 4096 && !self.context_accessories.body_budget.try_reserve(content_length) {
+                        return bad();
                     }
                     // Keep the part we have, with room for the rest.
                     bf.reserve(content_length);
@@ -1424,6 +1490,9 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                         let Ok(chunk) = chunk else { return bad(); };
                         // Check the size before appending.
                         if data.len() + chunk.len() > max_body {
+                            return bad();
+                        }
+                        if !self.context_accessories.body_budget.try_reserve(chunk.len()) {
                             return bad();
                         }
                         data.extend_from_slice(&chunk);
@@ -1468,6 +1537,17 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         let logic = self.get_from_headers("Content-Encoding")
             .and_then(|c| ContentDecoder::detect(c.as_ref()));
 
+        // Acquire the decode slot and reject oversized compressed bodies BEFORE buffering.
+        let _decode_guard = if logic.is_some() {
+            if self.content_length().is_some_and(|&cl| cl > crate::server::encoding::DEFAULT_MAX_DECODED_SIZE) {
+                return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
+            }
+            Some(crate::server::encoding::DecodeGuard::acquire()
+                .ok_or(WaterErrors::Http(HttpStatusCode::BAD_REQUEST))?)
+        } else {
+            None
+        };
+
         let data = match self.get_body_full_bytes().await? {
             None => return Ok(None),
             Some(d) => d,
@@ -1476,7 +1556,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         match logic {
             // not encoded (or unknown algorithm): hand back the original bytes
             None => Ok(Some(Cow::Borrowed(data.as_slice()))),
-            Some(logic) => match ContentDecoder::new(data, logic).decode() {
+            Some(logic) => match ContentDecoder::new(data, logic).decode_guarded() {
                 Some(decoded) => Ok(Some(Cow::Owned(decoded))),
                 None => Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST)),
             },
