@@ -430,7 +430,10 @@ async fn run_server_with_address<
                     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
                     if is_secure {
                         if let Some(acc) = tls_acceptor {
-                            if let Ok(tls_stream) = acc.accept(stream).await {
+                            if let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                acc.accept(stream),
+                            ).await {
                                 let connection = ConnectionStream::new(
                                     WaterStream::TLS(tls_stream), socket_addr);
                                 #[cfg(feature = "thread_shared_struct")]
@@ -478,8 +481,8 @@ async fn run_server_with_address<
                 // }
             }
             Err(_) => {
-                // Yield on errors to prevent a hot-loop (e.g. EMFILE)
-                tokio::task::yield_now().await;
+                // Back off briefly on errors (e.g. EMFILE) to prevent a 100% CPU hot-loop
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
     }

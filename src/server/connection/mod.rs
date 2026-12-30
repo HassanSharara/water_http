@@ -331,6 +331,11 @@ impl  ConnectionStream {
 
 
                     loop {
+                        if response_buffer.len() >= 16 * 1024 {
+                            if handle_responding(&mut response_buffer, stream).await.is_err() {
+                                break 'main_loop;
+                            }
+                        }
                         let buf_bytes = reading_buffer.chunk();
 
                         #[cfg(feature = "debugging")]
@@ -597,6 +602,12 @@ impl  ConnectionStream {
                                                     debug!("start draining remaining content length while rem is {rem}");
                                                 }
                                                 while rem > 0 {
+                                                    if reading_buffer.is_empty() {
+                                                        reading_buffer.reset();
+                                                    }
+                                                    if reading_buffer.mut_len() == 0 {
+                                                        reserve_buf(&mut reading_buffer);
+                                                    }
 
                                                     let r = match stream {
                                                         #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
@@ -612,6 +623,9 @@ impl  ConnectionStream {
 
                                                     };
                                                     if let Ok( r) = r {
+                                                        if r == 0 {
+                                                            break 'main_loop;
+                                                        }
                                                         reading_buffer.advance_mut(r);
                                                         let l = r.min(rem);
                                                         rem -= l;
@@ -637,6 +651,11 @@ impl  ConnectionStream {
                                 #[cfg(feature = "debugging")]
                                 {
                                     tracing::info!("incoming request is not enough: now we need to read more ");
+                                }
+                                if reading_buffer.len() > 64 * 1024 {
+                                    response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                    break 'main_loop;
                                 }
                                 continue 'main_loop;
                             }
@@ -981,6 +1000,7 @@ impl  ConnectionStream {
                                                       }
                                                   };
                                                   if let Ok( r) = r {
+                                                      if r == 0 { break 'main_loop; }
                                                       let l = r.min(rem);
                                                       rem -= l;
                                                       reading_buffer.advance(l);
@@ -1098,15 +1118,37 @@ pub (crate) async fn handle_responding<'e,
         return Err("can not flush data to stream");
     }
     response_buf.clear();
+    let conf = crate::server::get_server_config();
+    shrink_if_bloated(
+        response_buf,
+        conf.max_buffer_size_for_cache_writing_buffers,
+        conf.default_write_buffer_size,
+    );
     Ok(())
 }
 
+#[cfg(not(feature = "use_io_uring"))]
+#[inline(always)]
+fn shrink_if_bloated(buf: &mut BytesMut, max_cap: usize, default_cap: usize) {
+    if buf.cap() > max_cap {
+        *buf = BytesMut::with_capacity(default_cap);
+    }
+}
 
 //
 #[inline(always)]
 pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
     if buffer.is_empty() {
         buffer.reset();
+        #[cfg(not(feature = "use_io_uring"))]
+        {
+            let conf = crate::server::get_server_config();
+            shrink_if_bloated(
+                buffer,
+                conf.max_buffer_size_for_cache_reading_buffers,
+                conf.default_read_buffer_size,
+            );
+        }
         return
     }
 
@@ -1160,6 +1202,15 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) fn clear(&mut self){
         self.buffer.clear();
+        #[cfg(not(feature = "use_io_uring"))]
+        {
+            let conf = crate::server::get_server_config();
+            shrink_if_bloated(
+                &mut self.buffer,
+                conf.max_buffer_size_for_cache_body_buffers,
+                conf.default_body_buffer_size,
+            );
+        }
         // println!("buffer info {} {} {}",self.extended_bytes,self.bytes_red_by_buffer,self.advanced_bytes);
         self.extended_bytes = 0;
         self.bytes_red_by_buffer = 0;

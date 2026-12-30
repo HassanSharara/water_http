@@ -166,7 +166,11 @@ impl <'a:'request,'request
     -> ParsingBodyResults<'a> {
         
         let left_bytes_length = self.left_bytes.len();
-        let  remaining = *content_length - left_bytes_length ;
+        if left_bytes_length >= *content_length {
+            let data = XWWWFormUrlEncoded::new(&self.left_bytes[..*content_length]);
+            return ParsingBodyResults::FullBody(IBody::XWWWFormUrlEncoded(data));
+        }
+        let remaining = *content_length - left_bytes_length;
         let mut rem = remaining;
 
         self.body_reading_buffer.extend_from_slice(self.left_bytes);

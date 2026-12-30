@@ -330,6 +330,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
             return Ok(self.body_bytes_holder.as_ref());
         }
 
+        let max_body = get_server_config().max_request_size;
         #[cfg(feature = "accept_transfer_chunked")]
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
@@ -343,6 +344,9 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
                         |_chunk, data| {
+                            if full_bytes.len().saturating_add(data.len()) > max_body {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
@@ -366,6 +370,9 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     let mut bytes = vec![];
                     if let Ok(()) = puller.on_chunk(
                         |c| {
+                            if bytes.len().saturating_add(c.len()) > max_body {
+                                return Err(());
+                            }
                             bytes.extend_from_slice(c);
                             return Ok(());
                         }
@@ -1253,6 +1260,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
             return Ok(self.body_bytes_holder.as_ref());
         }
 
+        let max_body = get_server_config().max_request_size;
         #[cfg(feature = "accept_transfer_chunked")]
         {
             if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
@@ -1266,6 +1274,9 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     = getter.get_body_by_mechanism(ParsingBodyMechanism::ChunkedTransferEncoding).await {
                     let handling_chunk = chunk_reader.on_chunk_detected(
                         |_chunk, data| {
+                            if full_bytes.len().saturating_add(data.len()) > max_body {
+                                return Err(());
+                            }
                             full_bytes.extend_from_slice(data);
                             Ok(None)
                         }
@@ -1289,6 +1300,9 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
                     let mut bytes = vec![];
                     if let Ok(()) = puller.on_chunk(
                         |c| {
+                            if bytes.len().saturating_add(c.len()) > max_body {
+                                return Err(());
+                            }
                             bytes.extend_from_slice(c);
                             return Ok(());
                         }
