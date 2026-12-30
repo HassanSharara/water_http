@@ -95,7 +95,7 @@ impl PooledWaterBuffer {
 
         // 1. Check if the buffer is too large to keep in memory (Prevent bloat)
         // 2. Check if the cache is already full (Prevent leak)
-        if buf.cap() <= Self::conf_cap(ty)  {
+        if buf.cap() <= Self::conf_cap(ty) {
             ty.with_cache(|cache| {
                 let mut cache = cache.borrow_mut();
                 // We use the config value here instead of a CONST
@@ -104,7 +104,6 @@ impl PooledWaterBuffer {
                 }
             });
         }
-
     }
 }
 

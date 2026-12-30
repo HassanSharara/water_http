@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use water_buffer::WaterBuffer;
 use water_http_utils::request::HttpMethod;
 use crate::http::{FileRSender, ResponseData};
-use crate::http::date_setter::{write_date_header};
+use crate::http::date_setter::{write_date_header, write_ok_status_and_date};
 
 #[cfg(not(any(feature = "use_io_uring",feature = "use_only_http1")))]
 use crate::http::date_setter::date_header_value;
@@ -479,8 +479,13 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
     fn send_status_code(&mut self, http_status: StatusCode) {
         if self.is_status_written {return}
         let buf = &mut self.context.response_buffer;
-        buf.extend_from_slice(b"HTTP/1.1 ");
         let v = http_status.status.get();
+        if v == 200 {
+            write_ok_status_and_date(buf);
+            self.is_status_written = true;
+            return;
+        }
+        buf.extend_from_slice(b"HTTP/1.1 ");
         #[cfg(not(feature = "use_io_uring"))]
         {
             v.put_into(*buf);
@@ -559,30 +564,41 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
 
     #[inline(always)]
     fn set_header_ef<'h,K: Into<WaterBytes<'h>>, V: Into<WaterBytes<'h>>>(&mut self, key: K, value: V) {
-        if !self.is_status_written { self.send_status_code(StatusCode::OK);}
+        if !self.is_status_written {
+            #[cfg(not(feature = "use_io_uring"))]
+            write_ok_status_and_date(self.context.response_buffer);
+            #[cfg(feature = "use_io_uring")]
+            write_ok_status_and_date(&mut self.context.response_buffer);
+            self.is_status_written = true;
+        }
         let key_bytes = key.into();
         let value_bytes = value.into();
-
-        if let WaterBytes::Usize(u) = key_bytes {
-            #[cfg(not(feature = "use_io_uring"))]
-            u.put_into(self.context.response_buffer);
-            #[cfg(feature = "use_io_uring")]
-            {
-                u.put_into(&mut self.context.response_buffer);
-            }
-        } else {
-            self.context.response_buffer.extend_from_slice(key_bytes.as_bytes());
+        let buf = &mut self.context.response_buffer;
+        let mut key_itoa = std::mem::MaybeUninit::<itoa::Buffer>::uninit();
+        let mut val_itoa = std::mem::MaybeUninit::<itoa::Buffer>::uninit();
+        let kb = match &key_bytes {
+            WaterBytes::Usize(u) => key_itoa.write(itoa::Buffer::new()).format(*u).as_bytes(),
+            other => other.as_bytes(),
+        };
+        let vb = match &value_bytes {
+            WaterBytes::Usize(v) => val_itoa.write(itoa::Buffer::new()).format(*v).as_bytes(),
+            other => other.as_bytes(),
+        };
+        let klen = kb.len();
+        let vlen = vb.len();
+        let total = klen + 2 + vlen + 2;
+        buf.reserve(total);
+        let dst = buf.chunk_mut();
+        unsafe {
+            let p = dst.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(kb.as_ptr(), p, klen);
+            *p.add(klen) = b':';
+            *p.add(klen + 1) = b' ';
+            std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(klen + 2), vlen);
+            *p.add(klen + 2 + vlen) = b'\r';
+            *p.add(klen + 2 + vlen + 1) = b'\n';
         }
-        self.context.response_buffer.extend_from_slice(b": ");
-        if let WaterBytes::Usize(v) = value_bytes {
-            #[cfg(not(feature = "use_io_uring"))]
-            v.put_into(self.context.response_buffer);
-            #[cfg(feature = "use_io_uring")]
-            v.put_into(&mut self.context.response_buffer);
-        } else {
-            self.context.response_buffer.extend_from_slice(value_bytes.as_bytes());
-        }
-        self.context.response_buffer.extend_from_slice(b"\r\n");
+        buf.advance_mut(total);
     }
 
     #[inline(always)]
@@ -775,7 +791,7 @@ impl Into<WaterBytes<'_>> for &'static str {
 // use water_buffer::WaterBuffer;
 // use water_http_utils::request::HttpMethod;
 // use crate::http::{FileRSender, ResponseData};
-// use crate::http::date_setter::{write_date_header};
+// use crate::http::date_setter::{write_date_header, write_ok_status_and_date};
 //
 // #[cfg(not(any(feature = "use_io_uring",feature = "use_only_http1")))]
 // use crate::http::date_setter::date_header_value;
