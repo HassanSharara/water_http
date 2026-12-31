@@ -86,7 +86,7 @@ pub(crate) struct Http2Context<'a> {
     pub request_batch: (Request<RecvStream>, SendResponse<Bytes>),
     content_length: Option<usize>,
     reading_buffer: &'a mut BodyReadingBuffer,
-    path_query: Option<HashMap<String, String>>,
+    // path_query: Option<HashMap<String, String>>,
     #[cfg(feature = "accept_transfer_chunked")]
     to_advance: Option<usize>,
 }
@@ -128,7 +128,7 @@ impl<'a> Http2Context<'a> {
             request_batch,
             content_length: None,
             reading_buffer,
-            path_query,
+            // path_query,
             #[cfg(feature = "accept_transfer_chunked")]
 
             to_advance: None,
@@ -1031,31 +1031,50 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         None
     }
 
-    #[inline(always)]
     /// getting data from path query
     ///
     /// like <http://example.com/test?id=1>
     /// here you can get id value using this method
+    #[inline(always)]
     pub fn get_from_path_query(&self, key: &str) -> Option<Cow<'_, str>> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-            Protocol::Http2(h2) => {
-                if let Some(pq) = h2.path_query.as_ref() {
-                    if let Some(v) = pq.get(key) {
-                        return Some(Cow::from(v.to_string()));
-                    }
-                }
-                None
-            }
-            Protocol::Http1(h1) => {
-                if let Some(q) = h1.request.get_from_path_query(key) {
-                    return Some(Cow::Borrowed(q));
-                }
-                None
-            }
+            Protocol::Http2(h2) => h2
+                .request_batch
+                .0
+                .uri()
+                .query()?
+                .rsplit('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| Cow::Borrowed(v)),
+
+            Protocol::Http1(h1) => h1.request.get_from_path_query(key).map(Cow::Borrowed),
         }
     }
 
+
+    /// All query pairs in request order, borrowed from the request.
+    /// Repeated keys are kept, and a key without `=` gets an empty value.
+    /// Values are not percent-decoded.
+    #[inline]
+    pub fn path_query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        let query: &str = match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => h2.request_batch.0.uri().query().unwrap_or(""),
+
+            Protocol::Http1(h1) => h1
+                .request
+                .path()
+                .split_once('?')
+                .map_or("", |(_, q)| q),
+        };
+
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+    }
 
     #[inline(always)]
     pub(crate) async fn serve_ef(
@@ -2008,24 +2027,44 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
     ///
     /// like <http://example.com/test?id=1>
     /// here you can get id value using this method
+    #[inline(always)]
     pub fn get_from_path_query(&self, key: &str) -> Option<Cow<'_, str>> {
         match &self.protocol {
             #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
-            Protocol::Http2(h2) => {
-                if let Some(pq) = h2.path_query.as_ref() {
-                    if let Some(v) = pq.get(key) {
-                        return Some(Cow::from(v.to_string()));
-                    }
-                }
-                None
-            }
-            Protocol::Http1(h1) => {
-                if let Some(q) = h1.request.get_from_path_query(key) {
-                    return Some(Cow::Borrowed(q));
-                }
-                None
-            }
+            Protocol::Http2(h2) => h2
+                .request_batch
+                .0
+                .uri()
+                .query()?
+                .rsplit('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| Cow::Borrowed(v)),
+
+            Protocol::Http1(h1) => h1.request.get_from_path_query(key).map(Cow::Borrowed),
         }
+    }
+
+    /// All query pairs in request order, borrowed from the request.
+    /// Repeated keys are kept, and a key without `=` gets an empty value.
+    /// Values are not percent-decoded.
+    #[inline]
+    pub fn path_query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        let query: &str = match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => h2.request_batch.0.uri().query().unwrap_or(""),
+
+            Protocol::Http1(h1) => h1
+                .request
+                .path()
+                .split_once('?')
+                .map_or("", |(_, q)| q),
+        };
+
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
     }
 
     #[inline(always)]

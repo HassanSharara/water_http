@@ -131,13 +131,7 @@ IncomingRequest<'a, HEADERS_COUNT,PATH_QUERY_COUNT>
     /// - http:://examples.com/posts?id=1 the key is `id` and the value is `1`
     /// - http:://examples.com/posts?year=2024 the key is `year` and the value is `2024`
     pub fn get_from_path_query(&self,key:&str)->Option<&'a str>{
-      if let Some((_,q)) = self.http_request.path().to_query() {
-          let q = q.get(key);
-          if let Some(q) = q {
-              return Some(*q);
-          }
-      }
-        None
+        self.http_request.path().query_value(key)
     }
 
 }
