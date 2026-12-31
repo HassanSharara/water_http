@@ -198,7 +198,7 @@ pub struct HttpContext<
     pub(crate) protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
     peer: &'a SocketAddr,
     /// saving generic parameters injected with requested path
-    pub path_params_map: UnsafeCell<Option<HashMap<String, String>>>,
+    pub path_params_map: UnsafeCell<Option<crate::server::capsule::matcher::PathParams<'a>>>,
     pub body_bytes_holder: Option<Vec<u8>>,
     pub thread_shared_struct: Option<SHARED>,
     #[cfg(feature = "lazy_response")]
@@ -221,7 +221,7 @@ pub struct HttpContext<
     pub(crate) protocol: Protocol<'a, HEADERS_COUNT, PATH_QUERY_COUNT>,
     peer: &'a SocketAddr,
     /// saving generic parameters injected with requested path
-    pub path_params_map: UnsafeCell<Option<HashMap<String, String>>>,
+    pub path_params_map: UnsafeCell<Option<crate::server::capsule::matcher::PathParams<'a>>>,
     pub body_bytes_holder: Option<Vec<u8>>,
     #[cfg(feature = "lazy_response")]
     pub lazy_response: Option<LazyResponse>,
@@ -1023,7 +1023,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     /// getting from path generic injected parameters
     /// like <http://example.com/test/{id}>
     /// here id is a generic parameter
-    pub fn get_from_path_params(&'a self, key: &str) -> Option<&'a String> {
+    pub fn get_from_path_params(&self, key: &str) -> Option<&'a str> {
         let v = unsafe { &*self.path_params_map.get() };
         if let Some(p) = v {
             return p.get(key);
@@ -1109,14 +1109,16 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         }
 
         let incoming_method = self.method();
-        let path = self.path();
+        // `self.protocol` is immutable for the lifetime of `HttpContext<'a, ...>`,
+        // so borrowing `path` as `'a` avoids allocating `String`s for dynamic route params.
+        let path: &'a str = unsafe { &*(self.path() as *const str) };
         let r = matcher.match_path(incoming_method, path);
 
 
-        if let Some((holder, ref param)) = r {
+        if let Some((holder, param)) = r {
             if let Some(p) = param {
                 let path_params_cell = unsafe { &mut *self.path_params_map.get() };
-                *path_params_cell = Some(p.clone()).into();
+                *path_params_cell = Some(p);
             }
 
             // Extract raw pointers to the data while we still have the borrow
@@ -1130,7 +1132,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
             #[cfg(feature = "lazy_response")]
                 let apply_interceptors = holder.controller.apply_parents_interceptors;
             // Drop the borrow by ending the scope
-            drop(r); // Explicitly drop to end borrow
+            let _ = r;
 
             // Now reconstruct the slice from raw pointer
             // SAFETY: The middleware slice is part of the controller which is 'static,
@@ -1993,7 +1995,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
     /// getting from path generic injected parameters
     /// like <http://example.com/test/{id}>
     /// here id is a generic parameter
-    pub fn get_from_path_params(&'a self, key: &str) -> Option<&'a String> {
+    pub fn get_from_path_params(&self, key: &str) -> Option<&'a str> {
         let v = unsafe { &*self.path_params_map.get() };
         if let Some(p) = v {
             return p.get(key);
@@ -2079,12 +2081,14 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
             return ServingRequestResults::Done;
         }
         let incoming_method = self.method();
-        let path = self.path();
+        // `self.protocol` is immutable for the lifetime of `HttpContext<'a, ...>`,
+        // so borrowing `path` as `'a` avoids allocating `String`s for dynamic route params.
+        let path: &'a str = unsafe { &*(self.path() as *const str) };
         let r = matcher.match_path(incoming_method, path);
-        if let Some((holder, ref param)) = r {
+        if let Some((holder, param)) = r {
             if let Some(p) = param {
                 let path_params_cell = unsafe { &mut *self.path_params_map.get() };
-                *path_params_cell = Some(p.clone()).into();
+                *path_params_cell = Some(p);
             }
 
             // Extract raw pointers to the data while we still have the borrow
@@ -2098,7 +2102,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
             #[cfg(feature = "lazy_response")]
                 let apply_interceptors = holder.controller.apply_parents_interceptors;
             // Drop the borrow by ending the scope
-            drop(r); // Explicitly drop to end borrow
+            let _ = r;
             // Now reconstruct the slice from raw pointer
             // SAFETY: The middleware slice is part of the controller which is 'static,
             // so it's guaranteed to outlive this function call

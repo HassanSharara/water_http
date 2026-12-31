@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 #[cfg(feature = "debugging")]
 use tracing::debug;
-use water_http::server::{HttpContext, MiddlewareResult, ServerConfigurations};
+use water_http::server::{HttpContext, ServerConfigurations};
 use water_http::{functions_builder, InitControllersRoot, WaterController};
 use water_http::http::{HttpSenderTrait, ResponseData};
 use water_http::http::request::{DynamicBodyMap, DynamicBodyMapTrait, HttpGetterTrait, IBodyChunks, ParsingBodyMechanism, ParsingBodyResults};
@@ -67,14 +67,7 @@ WaterController! {
         POST -> "baseline11" -> baseline11(context) [super::baseline11]
     }
 
-    middleware -> (context {
 
-        if context.auto_solve_conflicts().await.is_err(){
-            return     super::MiddlewareResult::Stop;
-        }
-            super::MiddlewareResult::Pass
-
-    })
 }
 
 

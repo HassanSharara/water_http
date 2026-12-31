@@ -5,6 +5,45 @@ use crate::server::{CapsuleWaterController, MiddlewareCallback};
 #[cfg(feature = "lazy_response")]
 use crate::server::capsule::response_interceptors::InterceptorCallback;
 
+/// Zero-allocation stack storage for dynamic route parameters (`{id}`, `{*path}`).
+#[derive(Clone, Copy, Debug)]
+pub struct PathParams<'a> {
+    len: u8,
+    items: [(&'a str, &'a str); 8],
+}
+
+impl<'a> PathParams<'a> {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            len: 0,
+            items: [("", ""); 8],
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, key: &'a str, val: &'a str) {
+        let idx = self.len as usize;
+        if idx < 8 {
+            self.items[idx] = (key, val);
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        let mut i = 0;
+        let n = self.len as usize;
+        while i < n {
+            if self.items[i].0 == key {
+                return Some(self.items[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 #[cfg(not(feature = "thread_shared_struct"))]
 pub struct CapsuleHolder<
     #[cfg(feature = "use_tokio_send")]
@@ -131,11 +170,11 @@ H:'static + Send,
     }
 
     #[inline(always)]
-    pub fn match_path<'a>(
-        &'a self,
+    pub fn match_path<'m, 'a>(
+        &'m self,
         method: &str,
         path: &'a str,
-    ) -> Option<(&'a PathHolder<H,SHARED, QS, HS>, Option<HashMap<String,String>>)> {
+    ) -> Option<(&'m PathHolder<H,SHARED, QS, HS>, Option<PathParams<'a>>)> {
         let path = path.split_once('?').map_or(path, |(p, _)| p).trim_matches('/');
 
         // 1️⃣ static
@@ -154,7 +193,7 @@ H:'static + Send,
                 if holder.method != method {
                     continue 'outer;
                 }
-                let mut params = HashMap::new();
+                let mut params = PathParams::new();
                 let mut incoming_iter = path.split('/');
                 let mut original_iter = original_path.split('/');
 
@@ -163,7 +202,7 @@ H:'static + Send,
                 {
                     if opart.starts_with('{') && opart.ends_with('}') {
                         let name = &opart[1..opart.len() - 1];
-                        params.insert(name.to_string(),ipart.to_string());
+                        params.push(name, ipart);
                     } else if opart != ipart {
                         continue 'outer;
                     }
@@ -186,14 +225,13 @@ H:'static + Send,
                     if p.contains(">>") || p.contains("/*") || p.contains("<<") {
                         let base_prefix = p.split('{').next().unwrap_or("");
                         if path.starts_with(base_prefix) {
-                            let mut params = HashMap::new();
-
                             if let Some(start_idx) = p.find('{') {
                                 if let Some(end_idx) = p.find('}') {
+                                    let mut params = PathParams::new();
                                     let param_key = &p[start_idx + 1..end_idx];
 
                                     let tail_value = &path[base_prefix.len()..];
-                                    params.insert(param_key.to_string(), tail_value.to_string());
+                                    params.push(param_key, tail_value);
                                     return Some((holder, Some(params)));
                                 }
                             }
@@ -248,11 +286,11 @@ Matcher<H,QS,HS> {
             dynamic_paths
         }
     }
-    pub fn match_path<'a>(
-        &'a self,
+    pub fn match_path<'m, 'a>(
+        &'m self,
         method: &str,
         path: &'a str,
-    ) -> Option<(&'a PathHolder<H, QS, HS>, Option<HashMap<String,String>>)> {
+    ) -> Option<(&'m PathHolder<H, QS, HS>, Option<PathParams<'a>>)> {
         let path = path.split_once('?').map_or(path, |(p, _)| p).trim_matches('/');
 
         // 1️⃣ static
@@ -271,7 +309,7 @@ Matcher<H,QS,HS> {
                 if holder.method != method {
                     continue 'outer;
                 }
-                let mut params = HashMap::new();
+                let mut params = PathParams::new();
                 let mut incoming_iter = path.split('/');
                 let mut original_iter = original_path.split('/');
 
@@ -280,7 +318,7 @@ Matcher<H,QS,HS> {
                 {
                     if opart.starts_with('{') && opart.ends_with('}') {
                         let name = &opart[1..opart.len() - 1];
-                        params.insert(name.to_string(),ipart.to_string());
+                        params.push(name, ipart);
                     } else if opart != ipart {
                         continue 'outer;
                     }
@@ -303,14 +341,13 @@ Matcher<H,QS,HS> {
                     if p.contains(">>") || p.contains("/*") || p.contains("<<") {
                         let base_prefix = p.split('{').next().unwrap_or("");
                         if path.starts_with(base_prefix) {
-                            let mut params = HashMap::new();
-
                             if let Some(start_idx) = p.find('{') {
                                 if let Some(end_idx) = p.find('}') {
+                                    let mut params = PathParams::new();
                                     let param_key = &p[start_idx + 1..end_idx];
 
                                     let tail_value = &path[base_prefix.len()..];
-                                    params.insert(param_key.to_string(), tail_value.to_string());
+                                    params.push(param_key, tail_value);
                                     return Some((holder, Some(params)));
                                 }
                             }

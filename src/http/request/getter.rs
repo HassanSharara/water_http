@@ -587,17 +587,20 @@ impl<'a> HttpGetterTrait<'a> for Http2Getter<'a> {
 
                    if content_type.contains( "multipart/form-data" ) {
 
-                       let boundary  =
-                       match  content_type.split("boundary=")
-                           .last() {
-                           None => { return ParsingBodyResults::Err(
-                               WaterErrors::Http(HttpStatusCode::BAD_REQUEST)
-                           )}
-                           Some(data) => {data}
+                       let boundary = match content_type.split("boundary=").last() {
+                           None => {
+                               return ParsingBodyResults::Err(
+                                   WaterErrors::Http(HttpStatusCode::BAD_REQUEST)
+                               )
+                           }
+                           Some(data) => match content_type {
+                               // SAFETY: `self.batch.headers()` is immutable for `'a` while `H2StreamHolder`
+                               // only reads from the `RecvStream` body.
+                               Cow::Borrowed(_) => Cow::Borrowed(unsafe { &*(data as *const str) }),
+                               Cow::Owned(_) => Cow::Owned(data.to_owned()),
+                           },
                        };
-                      return  self.get_body_as_multipart(
-                          Cow::Owned(boundary.into())
-                      ).await;
+                       return self.get_body_as_multipart(boundary).await;
                    }
                    else if content_type.contains("application/x-www-form-urlencoded"){
                        return self.get_body_as_xww().await;
@@ -608,25 +611,25 @@ impl<'a> HttpGetterTrait<'a> for Http2Getter<'a> {
                 return self.get_body_as_bytes().await;
             }
             ParsingBodyMechanism::FormData => {
-                let content_type =
+                let boundary: Cow<'a, str> =
                     match self.batch.headers().get("Content-Type") {
                         None => {
-                            return  request_err
+                            return request_err
                         }
                         Some(data) => {
-                            let string  = data.to_str().unwrap_or("");
+                            let string = data.to_str().unwrap_or("");
                             match string.split("boundary=").last() {
-                                None => { return request_err}
-                                Some(data) => {
-                                    data.to_string()
+                                None => { return request_err }
+                                Some(b) => {
+                                    // SAFETY: `self.batch.headers()` is immutable for `'a` while
+                                    // `H2StreamHolder` only reads from the `RecvStream` body.
+                                    Cow::Borrowed(unsafe { &*(b as *const str) })
                                 }
                             }
                         }
                     };
 
-                return  self.get_body_as_multipart(
-                    content_type.into()
-                ).await;
+                return self.get_body_as_multipart(boundary).await;
             }
             ParsingBodyMechanism::XWWWFormData => {
                 return self.get_body_as_xww().await;
