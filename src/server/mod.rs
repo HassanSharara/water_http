@@ -47,7 +47,105 @@ pub use configurations::*;
 use crate::server::connection::{ConnectionStream, WaterStream};
 use crate::server::matcher::{DynamicPathVec, Matcher, MatcherInitializer, PathHolder};
 
-pub (crate) static mut STATIC_SERVER_CONFIGURATION:Option<ServerConfigurations> = None;
+pub(crate) static mut STATIC_SERVER_CONFIGURATION:Option<ServerConfigurations> = None;
+
+#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+pub(crate) mod local_dist {
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::net::{SocketAddr, TcpStream as StdTcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+    pub(crate) type MigrateMsg = (StdTcpStream, SocketAddr);
+
+    static WORKER_SENDERS: OnceLock<Vec<UnboundedSender<MigrateMsg>>> = OnceLock::new();
+    static WORKER_HOT: OnceLock<Vec<AtomicUsize>> = OnceLock::new();
+    static RR_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static MY_WORKER_ID: Cell<Option<usize>> = const { Cell::new(None) };
+        static MY_RX: RefCell<Option<UnboundedReceiver<MigrateMsg>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn init(worker_count: usize) -> Vec<UnboundedReceiver<MigrateMsg>> {
+        let mut txs = Vec::with_capacity(worker_count);
+        let mut rxs = Vec::with_capacity(worker_count);
+        let mut hot = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let (tx, rx) = unbounded_channel();
+            txs.push(tx);
+            rxs.push(rx);
+            hot.push(AtomicUsize::new(0));
+        }
+        let _ = WORKER_SENDERS.set(txs);
+        let _ = WORKER_HOT.set(hot);
+        rxs
+    }
+
+    pub(crate) fn set_worker_context(id: usize, rx: UnboundedReceiver<MigrateMsg>) {
+        MY_WORKER_ID.with(|c| c.set(Some(id)));
+        MY_RX.with(|r| *r.borrow_mut() = Some(rx));
+    }
+
+    pub(crate) fn take_receiver() -> Option<UnboundedReceiver<MigrateMsg>> {
+        MY_RX.with(|r| r.borrow_mut().take())
+    }
+
+    #[inline(always)]
+    pub(crate) fn worker_id() -> Option<usize> {
+        MY_WORKER_ID.with(|c| c.get())
+    }
+
+    #[inline(always)]
+    pub(crate) fn inc_hot(id: usize) {
+        if let Some(hot) = WORKER_HOT.get() {
+            if let Some(slot) = hot.get(id) {
+                slot.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn dec_hot(id: usize) {
+        if let Some(hot) = WORKER_HOT.get() {
+            if let Some(slot) = hot.get(id) {
+                slot.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn hot_count(id: usize) -> usize {
+        WORKER_HOT
+            .get()
+            .and_then(|hot| hot.get(id))
+            .map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+
+    /// Sends a plaintext `StdTcpStream` to a worker that currently has 0 hot connections.
+    pub(crate) fn try_offload(my_id: usize, stream: StdTcpStream, peer: SocketAddr) -> Result<(), StdTcpStream> {
+        let (Some(senders), Some(hot)) = (WORKER_SENDERS.get(), WORKER_HOT.get()) else {
+            return Err(stream);
+        };
+        let n = senders.len();
+        if n <= 1 {
+            return Err(stream);
+        }
+        let start = RR_CURSOR.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..n {
+            let target = (start + offset) % n;
+            if target == my_id {
+                continue;
+            }
+            if hot[target].load(Ordering::Relaxed) == 0 {
+                return senders[target].send((stream, peer)).map_err(|e| e.0 .0);
+            }
+        }
+        Err(stream)
+    }
+}
 #[allow(static_mut_refs)]
 pub (crate)  fn get_server_config()->&'static ServerConfigurations{
     unsafe  {
@@ -176,6 +274,9 @@ pub  fn run_server<
         #[cfg(feature = "cpu_affinity")]
             let core_ids = if conf.core_affinity { core_affinity::get_core_ids() } else { None };
 
+        #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+        let mut migrate_rxs = local_dist::init(conf.worker_threads_count);
+
         // We spawn exactly worker_threads_count.
         // Each thread will bind to ALL addresses in the config via SO_REUSEPORT.
         for _i in 0..conf.worker_threads_count {
@@ -184,8 +285,12 @@ pub  fn run_server<
 
             #[cfg(feature = "cpu_affinity")]
                 let core_id = core_ids.as_ref().and_then(|ids| ids.get(_i % ids.len()).cloned());
+            #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+            let migrate_rx = migrate_rxs.remove(0);
 
             let thread = std::thread::spawn(move || {
+                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+                local_dist::set_worker_context(_i, migrate_rx);
                 // Set CPU Affinity
                 #[cfg(feature = "cpu_affinity")]
                 if let Some(id) = core_id {
@@ -381,6 +486,29 @@ async fn run_server_with_address<
     // 2. Resource & Security Setup
     #[cfg(feature = "thread_shared_struct")]
         let shared_struct = shared_factory().await;
+
+    #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+    if let Some(mut rx) = local_dist::take_receiver() {
+        let matcher = matcher.clone();
+        #[cfg(feature = "thread_shared_struct")]
+        let shared_struct = shared_struct.clone();
+        tokio::task::spawn_local(async move {
+            while let Some((std_stream, peer_addr)) = rx.recv().await {
+                if let Ok(tcp) = tokio::net::TcpStream::from_std(std_stream) {
+                    let connection = ConnectionStream::new(WaterStream::TOStream(tcp), peer_addr);
+                    let matcher = matcher.clone();
+                    #[cfg(feature = "thread_shared_struct")]
+                    let shared_struct = shared_struct.clone();
+                    tokio::task::spawn_local(async move {
+                        #[cfg(feature = "thread_shared_struct")]
+                        serve_connection(connection, controller, shared_struct, matcher).await;
+                        #[cfg(not(feature = "thread_shared_struct"))]
+                        serve_connection(connection, controller, matcher).await;
+                    });
+                }
+            }
+        });
+    }
 
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
     let (tls_acceptor, is_secure) = {

@@ -148,7 +148,7 @@ impl  ConnectionStream {
                 }
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    &mut HttpStream::AsyncSecure(stream)
+                    HttpStream::AsyncSecure(stream)
                     ,&self.address,
                     controller,
                     shared_factory,
@@ -156,7 +156,7 @@ impl  ConnectionStream {
                 ).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    &mut HttpStream::AsyncSecure(stream)
+                    HttpStream::AsyncSecure(stream)
                     ,&self.address,
                     controller,
                     matcher.clone()
@@ -237,10 +237,10 @@ impl  ConnectionStream {
 
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    &mut HttpStream::Async(stream),&self.address,controller,shared_factory,matcher).await;
+                    HttpStream::Async(stream),&self.address,controller,shared_factory,matcher).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    &mut HttpStream::Async(stream),&self.address,controller,matcher).await;
+                    HttpStream::Async(stream),&self.address,controller,matcher).await;
             }
         };
 
@@ -266,7 +266,7 @@ impl  ConnectionStream {
         SHARED:Clone + Send + 'static,
         const HS:usize,
         const QS:usize,>
-    (stream:&mut HttpStream,peer:&SocketAddr,
+    (mut stream:HttpStream,peer:&SocketAddr,
      #[cfg(feature = "thread_shared_struct")]
       _controller:&'static  CapsuleWaterController<Holder,SHARED,HS,QS>,
      #[cfg(not(feature = "thread_shared_struct"))]
@@ -299,12 +299,16 @@ impl  ConnectionStream {
             let mut each_request_body_reading_buffer = BodyReadingBuffer::empty();
             let mut reading_buffer_opt: Option<BytesMut> = None;
             let mut response_buffer_opt: Option<BytesMut> = None;
+            #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+            let mut hot_guard = HotConnGuard::new();
 
             'main_loop: loop {
                 // On plaintext idle connections, release read/write buffers back to the
                 // thread-local pool while parked in `readable().await`, so idle sockets
                 // hold zero heap buffer memory (critical at 1M connections).
-                let read_size: usize = match stream {
+                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                let mut offload_now = false;
+                let read_size: usize = match &mut stream {
                     HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
                         let mut rb = reading_buffer_opt
                             .take()
@@ -330,6 +334,11 @@ impl  ConnectionStream {
                                         }
                                         PooledWaterBuffer::recycle(wb, BufType::Write);
                                     }
+                                    #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                                    if hot_guard.should_offload() {
+                                        offload_now = true;
+                                        break 0;
+                                    }
                                     if s.readable().await.is_err() {
                                         break 'main_loop;
                                     }
@@ -351,7 +360,7 @@ impl  ConnectionStream {
                             None => {
                                 if let Some(wb) = response_buffer_opt.as_mut() {
                                     if !wb.is_empty() {
-                                        if handle_responding(wb, stream).await.is_err() {
+                                        if handle_responding(wb, &mut stream).await.is_err() {
                                             break 'main_loop;
                                         }
                                     }
@@ -367,10 +376,39 @@ impl  ConnectionStream {
                         }
                     }
                 };
+                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                if offload_now {
+                    let owned_tcp = match stream {
+                        HttpStream::Async(t) => t,
+                        #[cfg(feature = "support_tls")]
+                        _ => unreachable!(),
+                    };
+                    match owned_tcp.into_std() {
+                        Ok(std_tcp) => {
+                            match crate::server::local_dist::try_offload(hot_guard.worker_id, std_tcp, *peer) {
+                                Ok(()) => return,
+                                Err(std_tcp) => match TcpStream::from_std(std_tcp) {
+                                    Ok(tokio_tcp) => stream = HttpStream::Async(tokio_tcp),
+                                    Err(_) => return,
+                                },
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                    let s_re = match &mut stream {
+                        HttpStream::Async(t) => t,
+                        #[cfg(feature = "support_tls")]
+                        _ => unreachable!(),
+                    };
+                    if s_re.readable().await.is_err() {
+                        break 'main_loop;
+                    }
+                    continue 'main_loop;
+                }
                 if read_size == 0 {
                     if let Some(wb) = response_buffer_opt.as_mut() {
                         if !wb.is_empty() {
-                            _ = handle_responding(wb, stream).await;
+                            _ = handle_responding(wb, &mut stream).await;
                         }
                     }
                     break 'main_loop;
@@ -391,7 +429,7 @@ impl  ConnectionStream {
 
                     loop {
                         if response_buffer.len() >= 16 * 1024 {
-                            if handle_responding(response_buffer, stream).await.is_err() {
+                            if handle_responding(response_buffer, &mut stream).await.is_err() {
                                 break 'main_loop;
                             }
                         }
@@ -432,7 +470,7 @@ impl  ConnectionStream {
                                     if *cl + total_request_size  >  config {
                                         let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                                         response_buffer.extend_from_slice(response);
-                                        flush_and_shutdown_write(response_buffer, stream).await;
+                                        flush_and_shutdown_write(response_buffer, &mut stream).await;
                                         break 'main_loop;
                                     }
                                 }
@@ -440,7 +478,7 @@ impl  ConnectionStream {
 
                                 if !request.headers().has_host {
                                     response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                    flush_and_shutdown_write(response_buffer, stream).await;
+                                    flush_and_shutdown_write(response_buffer, &mut stream).await;
                                     break 'main_loop;
                                 }
 
@@ -450,7 +488,7 @@ impl  ConnectionStream {
                                         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
                                     {
                                         response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                        if handle_responding(response_buffer, stream).await.is_err() {
+                                        if handle_responding(response_buffer, &mut stream).await.is_err() {
                                             break 'main_loop;
                                         }
                                     }
@@ -461,7 +499,7 @@ impl  ConnectionStream {
                                 debug!("left bytes {:?}",String::from_utf8_lossy(left_bytes));
                                 #[cfg(feature = "thread_shared_struct")]
                                     let mut context = HttpContext::<Holder,SHARED, HS, QS>::new(
-                                    Protocol::Http1(Http1Context::new(stream,
+                                    Protocol::Http1(Http1Context::new(&mut stream,
                                                                       response_buffer,
                                                                       &mut each_request_body_reading_buffer,
                                                                       left_bytes,
@@ -472,7 +510,7 @@ impl  ConnectionStream {
                                 #[cfg(not(feature = "thread_shared_struct"))]
                                     let mut context = HttpContext::<Holder, HS, QS>::new(
                                     Protocol::Http1(Http1Context::new(
-                                        stream,
+                                        &mut stream,
                                         response_buffer,
                                         &mut each_request_body_reading_buffer,
                                         left_bytes,
@@ -496,6 +534,8 @@ impl  ConnectionStream {
                                     ServingRequestResults::Stop => { break 'main_loop; }
 
                                     ServingRequestResults::Done => {
+                                        #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                                        hot_guard.record_request();
 
                                         #[cfg( feature = "count_connection_parsing_speed")]
                                         {
@@ -514,7 +554,7 @@ impl  ConnectionStream {
                                               {
                                                   if bytes_contains_ignore_ascii_case(conn_bytes, b"close") {
                                                       if !response_buffer.is_empty() {
-                                                          _= flush_and_shutdown_write(response_buffer,stream).await;
+                                                          _= flush_and_shutdown_write(response_buffer,&mut stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -524,7 +564,7 @@ impl  ConnectionStream {
                                               {
                                                   if !bytes_contains_ignore_ascii_case(conn_bytes, b"keep-alive") {
                                                       if !response_buffer.is_empty() {
-                                                          _= crate::server::connection::handle_responding(response_buffer, stream).await;
+                                                          _= crate::server::connection::handle_responding(response_buffer, &mut stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -663,7 +703,7 @@ impl  ConnectionStream {
                                                         reserve_buf(reading_buffer);
                                                     }
 
-                                                    let r = match stream {
+                                                    let r = match &mut stream {
                                                         #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
                                                         HttpStream::AsyncSecure(s) => {
                                                             s.read(reading_buffer.chunk_mut()).await
@@ -708,7 +748,7 @@ impl  ConnectionStream {
                                 }
                                 if reading_buffer.len() > 64 * 1024 {
                                     response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                    flush_and_shutdown_write(response_buffer, stream).await;
+                                    flush_and_shutdown_write(response_buffer, &mut stream).await;
                                     break 'main_loop;
                                 }
                                 continue 'main_loop;
@@ -722,14 +762,14 @@ impl  ConnectionStream {
                                   );
                                 }
                                 response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                flush_and_shutdown_write(response_buffer, stream).await;
+                                flush_and_shutdown_write(response_buffer, &mut stream).await;
                                 break 'main_loop
                             }
                         }
                     }
 
                     if   !response_buffer.is_empty() {
-                        if  handle_responding(response_buffer,stream).await.is_err() {
+                        if  handle_responding(response_buffer,&mut stream).await.is_err() {
                             break 'main_loop;
                         }
                     }
@@ -1183,6 +1223,64 @@ pub (crate) async fn handle_responding<'e,
         conf.default_write_buffer_size,
     );
     Ok(())
+}
+
+#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+struct HotConnGuard {
+    reqs: u32,
+    is_hot: bool,
+    worker_id: usize,
+    has_worker: bool,
+}
+
+#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl HotConnGuard {
+    const HOT_THRESHOLD: u32 = 256;
+
+    #[inline(always)]
+    fn new() -> Self {
+        match crate::server::local_dist::worker_id() {
+            Some(worker_id) => Self {
+                reqs: 0,
+                is_hot: false,
+                worker_id,
+                has_worker: true,
+            },
+            None => Self {
+                reqs: 0,
+                is_hot: false,
+                worker_id: 0,
+                has_worker: false,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn record_request(&mut self) {
+        if !self.has_worker || self.is_hot {
+            return;
+        }
+        self.reqs += 1;
+        if self.reqs >= Self::HOT_THRESHOLD {
+            self.is_hot = true;
+            crate::server::local_dist::inc_hot(self.worker_id);
+        }
+    }
+
+    #[inline(always)]
+    fn should_offload(&self) -> bool {
+        self.is_hot && crate::server::local_dist::hot_count(self.worker_id) > 1
+    }
+}
+
+#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl Drop for HotConnGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.is_hot {
+            crate::server::local_dist::dec_hot(self.worker_id);
+        }
+    }
 }
 
 #[cfg(not(feature = "use_io_uring"))]
