@@ -471,7 +471,7 @@ async fn run_server_with_address<
         }.expect("Failed to create socket");
 
         socket.set_reuseaddr(true).ok();
-        // socket.set_nodelay(true).ok();
+        socket.set_nodelay(get_server_config().nodelay).ok();
         #[cfg(all(
             unix,
             not(target_os = "solaris"),

@@ -177,6 +177,10 @@ pub struct ServerConfigurations {
     /// the env that you are working on
     pub core_affinity:bool,
 
+
+    pub nodelay:bool,
+
+
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
     /// - specify where should the system apply tls protocol on which ports
     /// the default value is ['443']
@@ -271,6 +275,7 @@ impl ServerConfigurations {
             #[cfg(feature = "on_accept_connection")]
             on_accept_connection: None,
             max_buffer_size_for_cache_body_buffers: EACH_REQUEST_BODY_READING_BUFFER,
+            nodelay: true,
         }
     }
 
