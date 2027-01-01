@@ -524,7 +524,7 @@ async fn run_server_with_address<
     #[cfg(feature = "debugging")]
     let connections_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    let mut accept_batch = 0u32;
+
     loop {
         match listener.accept().await {
 
@@ -608,13 +608,8 @@ async fn run_server_with_address<
                 // }
             }
             Err(_) => {
-                accept_batch += 1;
-                if accept_batch >= 64 {
-                    accept_batch = 0;
-                    tokio::task::yield_now().await;
-                }
                 // Back off briefly on errors (e.g. EMFILE) to prevent a 100% CPU hot-loop
-                // tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
     }
