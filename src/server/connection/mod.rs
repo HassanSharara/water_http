@@ -278,7 +278,8 @@ impl  ConnectionStream {
         matcher: Matcher<Holder, SHARED, HS, QS>,
         #[cfg(not(feature = "thread_shared_struct"))]
         matcher: Matcher<Holder, HS, QS>,
-    ) {
+    )
+    {
         use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
         use futures::FutureExt;
         use std::pin::Pin;
