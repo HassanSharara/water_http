@@ -299,6 +299,9 @@ impl ServerConfigurations {
     pub fn set_listeners_count(&mut self,c:usize){
         self.listeners_count = c;
     }
+    pub fn set_nodelay(&mut self,c:bool){
+        self.nodelay = c;
+    }
     ///
     /// # setting role to connect the server
     /// this role would be a type of `WaterIpAddressesRestriction`
