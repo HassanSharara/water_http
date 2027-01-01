@@ -529,7 +529,6 @@ async fn run_server_with_address<
         match listener.accept().await {
 
             Ok((stream, socket_addr)) => {
-                _=stream.set_nodelay(true);
                 #[cfg(feature = "on_accept_connection")]
                 if let Some(on_accept) = server_config.on_accept_connection {
                     match on_accept(&stream, &socket_addr) {
