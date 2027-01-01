@@ -253,7 +253,9 @@ impl  ConnectionStream {
 
 
 
-    // testing limited connections
+
+
+
     // Tokio (non io_uring) version. Place inside `impl ConnectionStream`.
     #[cfg(not(feature = "use_io_uring"))]
     #[inline]
@@ -281,7 +283,8 @@ impl  ConnectionStream {
         matcher: Matcher<Holder, SHARED, HS, QS>,
         #[cfg(not(feature = "thread_shared_struct"))]
         matcher: Matcher<Holder, HS, QS>,
-    ) {
+    )
+    {
         use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
         use futures::FutureExt;
         use std::pin::Pin;
@@ -318,14 +321,6 @@ impl  ConnectionStream {
                     // poll_read (not try_read): after a short read Tokio can wait
                     // for the next event without an extra recv.
                     let result = std::future::poll_fn(|cx| {
-                        // Touch the pool only when the socket has something for us.
-                        match s.poll_read_ready(cx) {
-                            Poll::Ready(Ok(())) => {}
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending if may_offload => return Poll::Ready(Ok(None)),
-                            Poll::Pending => return Poll::Pending,
-                        }
-
                         let mut rb = PooledWaterBuffer::new(BufType::Read).take_inner();
                         rb.reset();
                         let (poll, n) = {
@@ -507,7 +502,7 @@ impl  ConnectionStream {
                     }
 
                     #[allow(unused)]
-                        let mut close = false;
+                     let mut close = false;
                     #[cfg(not(feature = "never_close_connections"))]
                     {
                         let value = context.get_from_headers_as_bytes("Connection").unwrap_or(&[]);
@@ -603,350 +598,6 @@ impl  ConnectionStream {
             PooledWaterBuffer::recycle(wb, BufType::Write);
         }
     }
-
-
-    // // Tokio (non io_uring) version. Place inside `impl ConnectionStream`.
-    // #[cfg(not(feature = "use_io_uring"))]
-    // #[inline]
-    // async fn handle_h1_connections<
-    //     #[cfg(feature = "use_tokio_send")]
-    //     Holder: Send + 'static,
-    //     #[cfg(not(feature = "use_tokio_send"))]
-    //     Holder,
-    //     #[cfg(all(feature = "thread_shared_struct", not(feature = "use_tokio_send")))]
-    //     SHARED: Clone,
-    //     #[cfg(all(feature = "thread_shared_struct", feature = "use_tokio_send"))]
-    //     SHARED: Clone + Send + 'static,
-    //     const HS: usize,
-    //     const QS: usize,
-    // >(
-    //     mut stream: HttpStream,
-    //     peer: &SocketAddr,
-    //     #[cfg(feature = "thread_shared_struct")]
-    //     _controller: &'static CapsuleWaterController<Holder, SHARED, HS, QS>,
-    //     #[cfg(not(feature = "thread_shared_struct"))]
-    //     _controller: &'static CapsuleWaterController<Holder, HS, QS>,
-    //     #[cfg(feature = "thread_shared_struct")]
-    //     shared_factory: SHARED,
-    //     #[cfg(feature = "thread_shared_struct")]
-    //     matcher: Matcher<Holder, SHARED, HS, QS>,
-    //     #[cfg(not(feature = "thread_shared_struct"))]
-    //     matcher: Matcher<Holder, HS, QS>,
-    // )
-    // {
-    //     use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
-    //     use futures::FutureExt;
-    //     use std::pin::Pin;
-    //     use std::task::Poll;
-    //
-    //     let max_request_size = get_server_config().max_request_size;
-    //     let mut body = BodyReadingBuffer::empty();
-    //     let mut reading_buffer_opt: Option<BytesMut> = None;
-    //     let mut response_buffer_opt: Option<BytesMut> = None;
-    //     #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //         let mut hot_guard = HotConnGuard::new();
-    //
-    //     'main_loop: loop {
-    //         #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //             let mut offload_now = false;
-    //
-    //         let read_size: usize = match &mut stream {
-    //             // Plaintext with nothing buffered: hold no buffers while idle.
-    //             HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
-    //                 // Responses are already flushed on every path that reaches here.
-    //                 if let Some(wb) = response_buffer_opt.take() {
-    //                     PooledWaterBuffer::recycle(wb, BufType::Write);
-    //                 }
-    //                 if let Some(rb) = reading_buffer_opt.take() {
-    //                     PooledWaterBuffer::recycle(rb, BufType::Read);
-    //                 }
-    //
-    //                 #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //                     let may_offload = hot_guard.should_offload()
-    //                     && crate::server::local_dist::has_idle_worker(hot_guard.worker_id);
-    //                 #[cfg(not(all(feature = "distribute_over_local", not(feature = "use_tokio_send"))))]
-    //                     let may_offload = false;
-    //
-    //                 // poll_read (not try_read): after a short read Tokio can wait
-    //                 // for the next event without an extra recv.
-    //                 let result = std::future::poll_fn(|cx| {
-    //                     let mut rb = PooledWaterBuffer::new(BufType::Read).take_inner();
-    //                     rb.reset();
-    //                     let (poll, n) = {
-    //                         let mut dst = tokio::io::ReadBuf::new(rb.chunk_mut());
-    //                         let poll = Pin::new(&mut *s).poll_read(cx, &mut dst);
-    //                         (poll, dst.filled().len())
-    //                     };
-    //                     match poll {
-    //                         Poll::Ready(Ok(())) => Poll::Ready(Ok(Some((n, rb)))),
-    //                         Poll::Ready(Err(e)) => {
-    //                             PooledWaterBuffer::recycle(rb, BufType::Read);
-    //                             Poll::Ready(Err(e))
-    //                         }
-    //                         Poll::Pending => {
-    //                             PooledWaterBuffer::recycle(rb, BufType::Read);
-    //                             if may_offload {
-    //                                 Poll::Ready(Ok(None))
-    //                             } else {
-    //                                 Poll::Pending
-    //                             }
-    //                         }
-    //                     }
-    //                 })
-    //                     .await;
-    //
-    //                 match result {
-    //                     Ok(Some((n, rb))) => {
-    //                         reading_buffer_opt = Some(rb);
-    //                         n
-    //                     }
-    //                     Ok(None) => {
-    //                         #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //                         {
-    //                             offload_now = true;
-    //                         }
-    //                         0
-    //                     }
-    //                     Err(_) => break 'main_loop,
-    //                 }
-    //             }
-    //             // TLS, or a partially received request.
-    //             _ => {
-    //                 let rb = reading_buffer_opt
-    //                     .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
-    //                 reserve_buf(rb);
-    //                 match stream.poll_read(rb).now_or_never() {
-    //                     Some(Ok(n)) => n,
-    //                     Some(Err(_)) => break 'main_loop,
-    //                     None => {
-    //                         if let Some(wb) = response_buffer_opt.as_mut() {
-    //                             if !wb.is_empty() && handle_responding(wb, &mut stream).await.is_err() {
-    //                                 break 'main_loop;
-    //                             }
-    //                         }
-    //                         match stream.read(rb).await {
-    //                             Ok(n) => n,
-    //                             Err(_) => break 'main_loop,
-    //                         }
-    //                     }
-    //                 }
-    //             }
-    //         };
-    //
-    //         #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //         if offload_now {
-    //             let owned = match stream {
-    //                 HttpStream::Async(t) => t,
-    //                 #[cfg(feature = "support_tls")]
-    //                 _ => unreachable!(),
-    //             };
-    //             let Ok(std_tcp) = owned.into_std() else { return };
-    //             match crate::server::local_dist::try_offload(hot_guard.worker_id, std_tcp, *peer) {
-    //                 Ok(()) => return,
-    //                 Err(std_tcp) => match TcpStream::from_std(std_tcp) {
-    //                     Ok(t) => {
-    //                         // Wait here so a failed offload cannot spin.
-    //                         if t.readable().await.is_err() {
-    //                             return;
-    //                         }
-    //                         stream = HttpStream::Async(t);
-    //                     }
-    //                     Err(_) => return,
-    //                 },
-    //             }
-    //             continue 'main_loop;
-    //         }
-    //
-    //         if read_size == 0 {
-    //             if let Some(wb) = response_buffer_opt.as_mut() {
-    //                 if !wb.is_empty() {
-    //                     let _ = handle_responding(wb, &mut stream).await;
-    //                 }
-    //             }
-    //             break 'main_loop;
-    //         }
-    //
-    //         let reading_buffer = reading_buffer_opt
-    //             .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
-    //         let response_buffer = response_buffer_opt
-    //             .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Write).take_inner());
-    //         reading_buffer.advance_mut(read_size);
-    //
-    //         // Serve every complete request already buffered (pipelining).
-    //         while !reading_buffer.is_empty() {
-    //             if response_buffer.len() >= 16 * 1024
-    //                 && handle_responding(response_buffer, &mut stream).await.is_err()
-    //             {
-    //                 break 'main_loop;
-    //             }
-    //
-    //             let buf_bytes = reading_buffer.chunk();
-    //             let request = match IncomingRequest::<HS, QS>::new(buf_bytes) {
-    //                 FormingRequestResult::Success(request) => request,
-    //                 FormingRequestResult::ReadMore => {
-    //                     if reading_buffer.len() > 64 * 1024 {
-    //                         response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    //                         flush_and_shutdown_write(response_buffer, &mut stream).await;
-    //                         break 'main_loop;
-    //                     }
-    //                     continue 'main_loop;
-    //                 }
-    //                 FormingRequestResult::Err(_) => {
-    //                     response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    //                     flush_and_shutdown_write(response_buffer, &mut stream).await;
-    //                     break 'main_loop;
-    //                 }
-    //             };
-    //
-    //             let header_len = request.get_total_headers_length();
-    //             let declared = request.content_length().map(|cl| *cl);
-    //
-    //             if declared.is_some_and(|cl| cl.saturating_add(header_len) > max_request_size) {
-    //                 response_buffer.extend_from_slice(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    //                 flush_and_shutdown_write(response_buffer, &mut stream).await;
-    //                 break 'main_loop;
-    //             }
-    //             if !request.headers().has_host {
-    //                 response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    //                 flush_and_shutdown_write(response_buffer, &mut stream).await;
-    //                 break 'main_loop;
-    //             }
-    //
-    //             let left_bytes = &buf_bytes[header_len..];
-    //             if declared.is_some_and(|cl| left_bytes.len() < cl)
-    //                 && request
-    //                 .headers()
-    //                 .get_as_bytes("Expect")
-    //                 .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
-    //             {
-    //                 response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-    //                 if handle_responding(response_buffer, &mut stream).await.is_err() {
-    //                     break 'main_loop;
-    //                 }
-    //             }
-    //
-    //             // Scope the context so its borrows end before the buffers are touched.
-    //             let (close, content_length) = {
-    //                 #[cfg(feature = "thread_shared_struct")]
-    //                     let mut context = HttpContext::<Holder, SHARED, HS, QS>::new(
-    //                     Protocol::Http1(Http1Context::new(
-    //                         &mut stream, response_buffer, &mut body, left_bytes, request,
-    //                     )),
-    //                     peer,
-    //                 );
-    //                 #[cfg(not(feature = "thread_shared_struct"))]
-    //                     let mut context = HttpContext::<Holder, HS, QS>::new(
-    //                     Protocol::Http1(Http1Context::new(
-    //                         &mut stream, response_buffer, &mut body, left_bytes, request,
-    //                     )),
-    //                     peer,
-    //                 );
-    //                 #[cfg(feature = "thread_shared_struct")]
-    //                 {
-    //                     context.thread_shared_struct = Some(shared_factory.clone());
-    //                 }
-    //
-    //                 if let ServingRequestResults::Stop = context.serve_ef(matcher.clone()).await {
-    //                     break 'main_loop;
-    //                 }
-    //
-    //                 #[allow(unused)]
-    //                  let mut close = false;
-    //                 #[cfg(not(feature = "never_close_connections"))]
-    //                 {
-    //                     let value = context.get_from_headers_as_bytes("Connection").unwrap_or(&[]);
-    //                     #[cfg(not(feature = "close_if_not_keep_alive"))]
-    //                     {
-    //                         close = bytes_contains_ignore_ascii_case(value, b"close");
-    //                     }
-    //                     #[cfg(feature = "close_if_not_keep_alive")]
-    //                     {
-    //                         close = !bytes_contains_ignore_ascii_case(value, b"keep-alive");
-    //                     }
-    //                 }
-    //                 // We cannot know where an unread chunked body ends: never reuse
-    //                 // the connection, or leftover bytes could be parsed as a request.
-    //                 if context.get_from_headers_as_bytes("Transfer-Encoding").is_some() {
-    //                     close = true;
-    //                 }
-    //                 (close, context.content_length().map(|cl| *cl))
-    //             };
-    //
-    //             #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-    //             hot_guard.record_request();
-    //
-    //             if close {
-    //                 flush_and_shutdown_write(response_buffer, &mut stream).await;
-    //                 break 'main_loop;
-    //             }
-    //
-    //             reading_buffer.advance(header_len);
-    //
-    //             let mut rem = content_length.unwrap_or(0);
-    //             if rem == 0 {
-    //                 body.clear();
-    //                 continue;
-    //             }
-    //
-    //             // 1. Body bytes that arrived with the headers.
-    //             let buffered = rem.min(reading_buffer.len());
-    //             reading_buffer.advance(buffered);
-    //             rem -= buffered;
-    //
-    //             // 2. Body bytes the handler already read into `body`.
-    //             if rem > 0 {
-    //                 // `extended` is a copy of bytes counted in step 1.
-    //                 let extended = body.extended_bytes;
-    //                 let advanced = body.advanced_bytes;
-    //                 let copied_left = extended.saturating_sub(advanced).min(body.len());
-    //                 body.advance(copied_left);
-    //
-    //                 rem -= advanced.saturating_sub(extended).min(rem);
-    //                 let take = rem.min(body.len());
-    //                 body.advance(take);
-    //                 rem -= take;
-    //
-    //                 // Anything past this body belongs to the next request.
-    //                 if rem == 0 && !body.is_empty() {
-    //                     reading_buffer.reset();
-    //                     reading_buffer.extend_from_slice(body.chunk());
-    //                 }
-    //             }
-    //             body.clear();
-    //
-    //             // 3. Drain what is still on the socket.
-    //             while rem > 0 {
-    //                 if reading_buffer.is_empty() {
-    //                     reading_buffer.reset();
-    //                 }
-    //                 reserve_buf(reading_buffer);
-    //                 let n = match stream.read(reading_buffer).await {
-    //                     Ok(0) | Err(_) => break 'main_loop,
-    //                     Ok(n) => n,
-    //                 };
-    //                 reading_buffer.advance_mut(n);
-    //                 let used = n.min(rem);
-    //                 reading_buffer.advance(used);
-    //                 rem -= used;
-    //             }
-    //         }
-    //
-    //         // One write for all responses produced by this read.
-    //         if !response_buffer.is_empty()
-    //             && handle_responding(response_buffer, &mut stream).await.is_err()
-    //         {
-    //             break 'main_loop;
-    //         }
-    //     }
-    //
-    //     body.clear();
-    //     if let Some(rb) = reading_buffer_opt.take() {
-    //         PooledWaterBuffer::recycle(rb, BufType::Read);
-    //     }
-    //     if let Some(wb) = response_buffer_opt.take() {
-    //         PooledWaterBuffer::recycle(wb, BufType::Write);
-    //     }
-    // }
 
     // #[inline(always)]
     // async fn handle_h1_connections

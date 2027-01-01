@@ -609,7 +609,8 @@ async fn run_server_with_address<
             }
             Err(_) => {
                 // Back off briefly on errors (e.g. EMFILE) to prevent a 100% CPU hot-loop
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                // tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         }
     }
