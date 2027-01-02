@@ -1,9 +1,74 @@
 #![allow(static_mut_refs)]
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use crate::server::capsule::WaterSingleFunction;
 use crate::server::{CapsuleWaterController, MiddlewareCallback};
 #[cfg(feature = "lazy_response")]
 use crate::server::capsule::response_interceptors::InterceptorCallback;
+
+/// Fast non-cryptographic hasher (FxHash) for static/dynamic route lookup.
+#[derive(Default)]
+pub struct FxHasher {
+    hash: usize,
+}
+
+impl FxHasher {
+    const K: usize = 0x517cc1b727220a95_u64 as usize;
+
+    #[inline(always)]
+    fn add_to_hash(&mut self, i: usize) {
+        self.hash = self.hash.rotate_left(5).bitxor_mul(i, Self::K);
+    }
+}
+
+trait BitXorMul {
+    fn bitxor_mul(self, rhs: usize, k: usize) -> usize;
+}
+
+impl BitXorMul for usize {
+    #[inline(always)]
+    fn bitxor_mul(self, rhs: usize, k: usize) -> usize {
+        (self ^ rhs).wrapping_mul(k)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.hash as u64
+    }
+
+    #[inline(always)]
+    fn write(&mut self, mut bytes: &[u8]) {
+        #[cfg(target_pointer_width = "64")]
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(chunk as usize);
+            bytes = &bytes[8..];
+        }
+        while bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.add_to_hash(chunk as usize);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
+            self.add_to_hash(chunk as usize);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i);
+    }
+}
+
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub type MatcherMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// Zero-allocation stack storage for dynamic route parameters (`{id}`, `{*path}`).
 #[derive(Clone, Copy, Debug)]
@@ -106,8 +171,8 @@ pub struct MatcherInitializer<'a,
     #[cfg(not(feature = "use_tokio_send"))]
     SHARED:Clone+'static ,
     const QS:usize,const HS:usize> {
-    static_paths:&'a mut HashMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
-    dynamic_paths:&'a mut HashMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
+    static_paths:&'a mut MatcherMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
+    dynamic_paths:&'a mut MatcherMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
 
 }
 
@@ -119,8 +184,8 @@ pub struct MatcherInitializer<'a,
     #[cfg(not(feature = "use_tokio_send"))]
     H:'static,
     const QS:usize,const HS:usize> {
-    static_paths:&'a mut HashMap<String,Vec<PathHolder<H,QS,HS>>>,
-    dynamic_paths:&'a mut HashMap<usize,DynamicPathVec<H,QS,HS>>,
+    static_paths:&'a mut MatcherMap<String,Vec<PathHolder<H,QS,HS>>>,
+    dynamic_paths:&'a mut MatcherMap<usize,DynamicPathVec<H,QS,HS>>,
 }
 
 
@@ -136,8 +201,8 @@ pub (crate) struct Matcher<
     #[cfg(not(feature = "use_tokio_send"))]
     SHARED:Clone+'static ,
     const QS:usize,const HS:usize> {
-    pub(crate) static_paths:&'static  HashMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
-    pub(crate) dynamic_paths:&'static HashMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
+    pub(crate) static_paths:&'static  MatcherMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
+    pub(crate) dynamic_paths:&'static MatcherMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
 
 }
 
@@ -152,6 +217,7 @@ H:'static + Send,
     #[cfg(not(feature = "use_tokio_send"))]
     SHARED:Clone+'static ,const HS:usize,const QS:usize>  Matcher<H,SHARED,QS,HS> {
 
+    #[inline(always)]
     pub fn clone(&self)->Matcher<H,SHARED,QS,HS>{
         Matcher {
             static_paths:self.static_paths,
@@ -159,9 +225,10 @@ H:'static + Send,
         }
     }
 
+    #[inline(always)]
     pub fn new(
-        static_paths:&'static  HashMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
-        dynamic_paths:&'static  HashMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
+        static_paths:&'static  MatcherMap<String,Vec<PathHolder<H,SHARED,QS,HS>>>,
+        dynamic_paths:&'static  MatcherMap<usize,DynamicPathVec<H,SHARED,QS,HS>>,
     )->Matcher<H,SHARED,QS,HS>{
         Matcher {
             static_paths,
@@ -257,8 +324,8 @@ pub struct Matcher<
     #[cfg(not(feature = "use_tokio_send"))]
     H:'static,
     const QS:usize,const HS:usize> {
-    pub(crate) static_paths:&'static  HashMap<String,Vec<PathHolder<H,QS,HS>>>,
-    pub(crate) dynamic_paths:&'static  HashMap<usize,DynamicPathVec<H,QS,HS>>,
+    pub(crate) static_paths:&'static  MatcherMap<String,Vec<PathHolder<H,QS,HS>>>,
+    pub(crate) dynamic_paths:&'static  MatcherMap<usize,DynamicPathVec<H,QS,HS>>,
 }
 
 
@@ -274,21 +341,24 @@ impl <
 >
 Matcher<H,QS,HS> {
 
+    #[inline(always)]
     pub fn clone(&self)->Matcher<H,QS,HS>{
         Matcher {
             static_paths:self.static_paths,
             dynamic_paths:self.dynamic_paths
         }
     }
+    #[inline(always)]
     pub fn new(
-        static_paths:&'static  HashMap<String,Vec<PathHolder<H,QS,HS>>>,
-        dynamic_paths:&'static  HashMap<usize,DynamicPathVec<H,QS,HS>>,
+        static_paths:&'static  MatcherMap<String,Vec<PathHolder<H,QS,HS>>>,
+        dynamic_paths:&'static  MatcherMap<usize,DynamicPathVec<H,QS,HS>>,
     )->Matcher<H,QS,HS>{
         Matcher {
             static_paths,
             dynamic_paths
         }
     }
+    #[inline(always)]
     pub fn match_path<'m, 'a>(
         &'m self,
         method: &str,
@@ -377,8 +447,8 @@ impl <
 
     pub fn format(
         prefix_string:&mut String,
-        static_paths:& mut HashMap<String,Vec<PathHolder<H,HS,QS>>>,
-        dynamic_paths:& mut HashMap<usize,DynamicPathVec<H,HS,QS>>,
+        static_paths:& mut MatcherMap<String,Vec<PathHolder<H,HS,QS>>>,
+        dynamic_paths:& mut MatcherMap<usize,DynamicPathVec<H,HS,QS>>,
         controller:&'static CapsuleWaterController<H,HS,QS>,
         mut father_controllers:Vec<&'static CapsuleWaterController<H,HS,QS>>
     ){
@@ -444,8 +514,8 @@ impl <
 
 
     pub (crate) fn serialize<'a>(
-        static_paths:&'a mut HashMap<String,Vec<PathHolder<H,HS,QS>>>,
-        dynamic_paths:&'a mut HashMap<usize,DynamicPathVec<H,HS,QS>>,
+        static_paths:&'a mut MatcherMap<String,Vec<PathHolder<H,HS,QS>>>,
+        dynamic_paths:&'a mut MatcherMap<usize,DynamicPathVec<H,HS,QS>>,
         controller:&'static CapsuleWaterController<H,HS,QS>
     )->MatcherInitializer<'a,H,HS,QS>{
         let mut p = String::new();
@@ -506,8 +576,8 @@ impl <
 
     pub fn format(
         prefix_string:&mut String,
-        static_paths:& mut HashMap<String,Vec<PathHolder<H,SHARED,HS,QS>>>,
-        dynamic_paths:& mut HashMap<usize,DynamicPathVec<H,SHARED,HS,QS>>,
+        static_paths:& mut MatcherMap<String,Vec<PathHolder<H,SHARED,HS,QS>>>,
+        dynamic_paths:& mut MatcherMap<usize,DynamicPathVec<H,SHARED,HS,QS>>,
         controller:&'static CapsuleWaterController<H,SHARED,HS,QS>,
       ){
 
@@ -562,8 +632,8 @@ impl <
 
 
     pub (crate) fn serialize<'a>(
-        static_paths:&'a mut HashMap<String,Vec<PathHolder<H,SHARED,HS,QS>>>,
-        dynamic_paths:&'a mut HashMap<usize,DynamicPathVec<H,SHARED,HS,QS>>,
+        static_paths:&'a mut MatcherMap<String,Vec<PathHolder<H,SHARED,HS,QS>>>,
+        dynamic_paths:&'a mut MatcherMap<usize,DynamicPathVec<H,SHARED,HS,QS>>,
         controller:&'static CapsuleWaterController<H,SHARED,HS,QS>
     )->MatcherInitializer<'a,H,SHARED,HS,QS>{
         let mut p = String::new();

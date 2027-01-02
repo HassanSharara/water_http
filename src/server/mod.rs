@@ -5,7 +5,6 @@ pub(crate) mod configurations;
 mod tls;
 mod sr_context;
 
-use std::collections::HashMap;
 #[cfg(feature = "thread_shared_struct")]
 use std::future::Future;
 pub  use sr_context::*;
@@ -185,14 +184,14 @@ pub  fn run_server<
     shared_factory:fn()->std::pin::Pin<Box<dyn Future<Output=SHARED>>>,
 
     #[cfg(feature = "thread_shared_struct")]
-    static_path:&'static mut Option<HashMap<String,Vec<PathHolder<Holder,SHARED,HS,QS>>>>,
+    static_path:&'static mut Option<matcher::MatcherMap<String,Vec<PathHolder<Holder,SHARED,HS,QS>>>>,
     #[cfg(feature = "thread_shared_struct")]
-    dynamic_path:&'static mut Option<HashMap<usize,DynamicPathVec<Holder,SHARED,HS,QS>>>,
+    dynamic_path:&'static mut Option<matcher::MatcherMap<usize,DynamicPathVec<Holder,SHARED,HS,QS>>>,
 
     #[cfg(not(feature = "thread_shared_struct"))]
-    static_path:&'static mut Option<HashMap<String,Vec<PathHolder<Holder,HS,QS>>>>,
+    static_path:&'static mut Option<matcher::MatcherMap<String,Vec<PathHolder<Holder,HS,QS>>>>,
     #[cfg(not(feature = "thread_shared_struct"))]
-    dynamic_path:&'static mut Option<HashMap<usize,DynamicPathVec<Holder,HS,QS>>>,
+    dynamic_path:&'static mut Option<matcher::MatcherMap<usize,DynamicPathVec<Holder,HS,QS>>>,
 )
 {
     // {
@@ -225,8 +224,8 @@ pub  fn run_server<
     controller.____insure_binding();
 
     // 2. MATCHER SERIALIZATION
-    *static_path = Some(HashMap::new());
-    *dynamic_path = Some(HashMap::new());
+    *static_path = Some(matcher::MatcherMap::default());
+    *dynamic_path = Some(matcher::MatcherMap::default());
     let sp = static_path.as_mut().unwrap();
     let dp = dynamic_path.as_mut().unwrap();
     _ = MatcherInitializer::serialize(sp, dp, controller);
