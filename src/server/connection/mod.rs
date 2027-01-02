@@ -525,17 +525,21 @@ impl  ConnectionStream {
                                         close = !bytes_contains_ignore_ascii_case(value, b"keep-alive");
                                     }
                                 }
-                                // The end of an unread chunked body is unknown here, so
-                                // reusing the connection would parse body bytes as a request.
-                                if context.get_from_headers_as_bytes("Transfer-Encoding").is_some() {
-                                    close = true;
+                                let length = context.content_length().map(|cl| *cl);
+                                let mut chunked = false;
+                                if let Some(te) = context.get_from_headers_as_bytes("Transfer-Encoding") {
+                                    chunked = is_chunked(te);
+                                    // Unknown coding, or two conflicting lengths: never reuse.
+                                    if !chunked || length.is_some() {
+                                        close = true;
+                                    }
                                 }
-                                Some((close, context.content_length().map(|cl| *cl).unwrap_or(0)))
+                                Some((close, length.unwrap_or(0), chunked))
                             }
                         }
                     };
 
-                    let Some((close, content_length)) = outcome else {
+                    let Some((close, content_length, chunked)) = outcome else {
                         // Responses to earlier pipelined requests must still go out.
                         if !response_buffer.is_empty() {
                             let _ = handle_responding(response_buffer, &mut stream).await;
@@ -549,6 +553,58 @@ impl  ConnectionStream {
                     if close {
                         flush_and_shutdown_write(response_buffer, &mut stream).await;
                         break 'main_loop;
+                    }
+
+                    // Chunked: find where the body ends, so the connection can be reused.
+                    if chunked {
+                        let mut scanner = ChunkScanner::new(get_server_config().max_request_size);
+                        let Ok((used, mut done)) = scanner.feed(&reading_buffer.chunk()[header_len..]) else {
+                            flush_and_shutdown_write(response_buffer, &mut stream).await;
+                            break 'main_loop;
+                        };
+                        reading_buffer.advance(header_len + used);
+
+                        // Then whatever the handler read from the socket.
+                        let from_socket = body.bytes_red_by_buffer;
+                        if from_socket > 0 {
+                            let len = body.len();
+                            if from_socket > len {
+                                // Part of it is gone, so the end cannot be verified.
+                                flush_and_shutdown_write(response_buffer, &mut stream).await;
+                                break 'main_loop;
+                            }
+                            let mut tail = &body.chunk()[len - from_socket..];
+                            if !done {
+                                let Ok((used, finished)) = scanner.feed(tail) else {
+                                    flush_and_shutdown_write(response_buffer, &mut stream).await;
+                                    break 'main_loop;
+                                };
+                                tail = &tail[used..];
+                                done = finished;
+                            }
+                            reading_buffer.extend_from_slice(tail);
+                        }
+                        body.clear();
+
+                        if !done && !response_buffer.is_empty()
+                            && handle_responding(response_buffer, &mut stream).await.is_err()
+                        {
+                            break 'main_loop;
+                        }
+                        while !done {
+                            reserve_buf(reading_buffer);
+                            let n = match stream.read(reading_buffer).await {
+                                Ok(0) | Err(_) => break 'main_loop,
+                                Ok(n) => n,
+                            };
+                            reading_buffer.advance_mut(n);
+                            let Ok((used, finished)) = scanner.feed(reading_buffer.chunk()) else {
+                                break 'main_loop;
+                            };
+                            reading_buffer.advance(used);
+                            done = finished;
+                        }
+                        continue;
                     }
 
                     // Consume the headers and the part of the body that came with them.
@@ -1083,6 +1139,97 @@ fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> boo
     haystack
         .windows(needle_lower.len())
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+#[cfg(not(feature = "use_io_uring"))]
+#[inline(always)]
+fn is_chunked(value: &[u8]) -> bool {
+    // "chunked" must be the last coding in the list.
+    value
+        .rsplit(|&b| b == b',')
+        .next()
+        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+}
+
+/// Finds the end of a chunked body without decoding or copying it.
+/// Input may arrive split at any byte.
+#[cfg(not(feature = "use_io_uring"))]
+struct ChunkScanner {
+    state: ChunkState,
+    seen: usize,
+    limit: usize,
+}
+
+#[cfg(not(feature = "use_io_uring"))]
+#[derive(Clone, Copy)]
+enum ChunkState {
+    Size { size: usize, digits: bool, extension: bool },
+    SizeLf(usize),
+    Data(usize),
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerLine,
+    TrailerLf,
+    EndLf,
+}
+
+#[cfg(not(feature = "use_io_uring"))]
+impl ChunkScanner {
+    const START: ChunkState = ChunkState::Size { size: 0, digits: false, extension: false };
+
+    #[inline(always)]
+    fn new(limit: usize) -> Self {
+        Self { state: Self::START, seen: 0, limit }
+    }
+
+    /// Returns how many bytes belong to the body and whether it is complete.
+    /// An error means the framing is invalid or the body is too large.
+    fn feed(&mut self, data: &[u8]) -> Result<(usize, bool), ()> {
+        use ChunkState::*;
+        let mut i = 0;
+        let mut done = false;
+        while i < data.len() && !done {
+            if let Data(left) = self.state {
+                let take = left.min(data.len() - i);
+                i += take;
+                self.state = if take == left { DataCr } else { Data(left - take) };
+                continue;
+            }
+            let byte = data[i];
+            i += 1;
+            self.state = match (self.state, byte) {
+                (Size { size, digits: true, .. }, b'\r') => SizeLf(size),
+                (Size { extension: true, .. }, b'\n') => return Err(()),
+                (Size { extension: true, .. }, _) => self.state,
+                (Size { size, digits: true, .. }, b';') => Size { size, digits: true, extension: true },
+                (Size { size, .. }, _) => {
+                    let digit = (byte as char).to_digit(16).ok_or(())? as usize;
+                    let size = size.checked_mul(16).and_then(|s| s.checked_add(digit)).ok_or(())?;
+                    Size { size, digits: true, extension: false }
+                }
+                (SizeLf(0), b'\n') => TrailerStart,
+                (SizeLf(size), b'\n') => Data(size),
+                (DataCr, b'\r') => DataLf,
+                (DataLf, b'\n') => Self::START,
+                (TrailerStart, b'\r') => EndLf,
+                (TrailerStart | TrailerLine, b'\n') => return Err(()),
+                (TrailerLine, b'\r') => TrailerLf,
+                (TrailerStart | TrailerLine, _) => TrailerLine,
+                (TrailerLf, b'\n') => TrailerStart,
+                (EndLf, b'\n') => {
+                    done = true;
+                    EndLf
+                }
+                _ => return Err(()),
+            };
+        }
+        self.seen = self.seen.saturating_add(i);
+        if self.seen > self.limit {
+            return Err(());
+        }
+        Ok((i, done))
+    }
 }
 
 #[cfg(not(feature = "use_io_uring"))]
