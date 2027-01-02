@@ -996,10 +996,10 @@ impl  ConnectionStream {
 
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    HttpStream::Async(stream),&self.address,controller,shared_factory,matcher).await;
+                    HttpStream::from_tokio_tcp(stream),&self.address,controller,shared_factory,matcher).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    HttpStream::Async(stream),&self.address,controller,matcher).await;
+                    HttpStream::from_tokio_tcp(stream),&self.address,controller,matcher).await;
             }
         };
 
@@ -1409,6 +1409,8 @@ impl  ConnectionStream {
             let mut response_buffer_opt: Option<BytesMut> = None;
             #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
             let mut hot_guard = HotConnGuard::new();
+            #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+            let mut drained_on_read = false;
 
             'main_loop: loop {
                 // On plaintext idle connections, release read/write buffers back to the
@@ -1417,6 +1419,102 @@ impl  ConnectionStream {
                 #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
                 let mut offload_now = false;
                 let read_size: usize = match &mut stream {
+                    #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+                    HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
+                        use std::io::Read;
+                        if drained_on_read {
+                            drained_on_read = false;
+                            if let Some(rb) = reading_buffer_opt.take() {
+                                PooledWaterBuffer::recycle(rb, BufType::Read);
+                            }
+                            if let Some(mut wb) = response_buffer_opt.take() {
+                                if !wb.is_empty() {
+                                    if handle_responding(&mut wb, s).await.is_err() {
+                                        PooledWaterBuffer::recycle(wb, BufType::Write);
+                                        break 'main_loop;
+                                    }
+                                }
+                                PooledWaterBuffer::recycle(wb, BufType::Write);
+                            }
+                            #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                            if hot_guard.should_offload() {
+                                offload_now = true;
+                            }
+                            #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                            let should_park = !offload_now;
+                            #[cfg(not(all(feature = "distribute_over_local", not(feature = "use_tokio_send"))))]
+                            let should_park = true;
+                            if should_park && s.0.readable().await.is_err() {
+                                break 'main_loop;
+                            }
+                        }
+                        #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                        let is_offload = offload_now;
+                        #[cfg(not(all(feature = "distribute_over_local", not(feature = "use_tokio_send"))))]
+                        let is_offload = false;
+                        if is_offload {
+                            0
+                        } else {
+                            let mut rb = reading_buffer_opt
+                                .take()
+                                .unwrap_or_else(|| PooledWaterBuffer::new(BufType::Read).take_inner());
+                            rb.reset();
+                            loop {
+                                let mut guard = match s.0.readable().await {
+                                    Ok(g) => g,
+                                    Err(_) => {
+                                        PooledWaterBuffer::recycle(rb, BufType::Read);
+                                        break 'main_loop;
+                                    }
+                                };
+                                let dst = rb.chunk_mut();
+                                let cap = dst.len();
+                                match guard.get_inner_mut().read(dst) {
+                                    Ok(0) => {
+                                        reading_buffer_opt = Some(rb);
+                                        break 0;
+                                    }
+                                    Ok(n) => {
+                                        if n < cap {
+                                            guard.clear_ready();
+                                            drained_on_read = true;
+                                        }
+                                        reading_buffer_opt = Some(rb);
+                                        break n;
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        guard.clear_ready();
+                                        PooledWaterBuffer::recycle(rb, BufType::Read);
+                                        if let Some(mut wb) = response_buffer_opt.take() {
+                                            if !wb.is_empty() {
+                                                if handle_responding(&mut wb, s).await.is_err() {
+                                                    PooledWaterBuffer::recycle(wb, BufType::Write);
+                                                    break 'main_loop;
+                                                }
+                                            }
+                                            PooledWaterBuffer::recycle(wb, BufType::Write);
+                                        }
+                                        #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
+                                        if hot_guard.should_offload() {
+                                            offload_now = true;
+                                            break 0;
+                                        }
+                                        if s.0.readable().await.is_err() {
+                                            break 'main_loop;
+                                        }
+                                        rb = PooledWaterBuffer::new(BufType::Read).take_inner();
+                                        rb.reset();
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(_) => {
+                                        PooledWaterBuffer::recycle(rb, BufType::Read);
+                                        break 'main_loop;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
                     HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
                         let mut rb = reading_buffer_opt
                             .take()
@@ -1495,9 +1593,17 @@ impl  ConnectionStream {
                         Ok(std_tcp) => {
                             match crate::server::local_dist::try_offload(hot_guard.worker_id, std_tcp, *peer) {
                                 Ok(()) => return,
-                                Err(std_tcp) => match TcpStream::from_std(std_tcp) {
-                                    Ok(tokio_tcp) => stream = HttpStream::Async(tokio_tcp),
-                                    Err(_) => return,
+                                Err(std_tcp) => {
+                                    #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+                                    match crate::server::sr_context::PlainTcpStream::from_std(std_tcp) {
+                                        Ok(p) => stream = HttpStream::Async(p),
+                                        Err(_) => return,
+                                    }
+                                    #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
+                                    match TcpStream::from_std(std_tcp) {
+                                        Ok(tokio_tcp) => stream = HttpStream::Async(tokio_tcp),
+                                        Err(_) => return,
+                                    }
                                 },
                             }
                         }
@@ -1508,7 +1614,11 @@ impl  ConnectionStream {
                         #[cfg(feature = "support_tls")]
                         _ => unreachable!(),
                     };
-                    if s_re.readable().await.is_err() {
+                    #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+                    let r_err = s_re.0.readable().await.is_err();
+                    #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
+                    let r_err = s_re.readable().await.is_err();
+                    if r_err {
                         break 'main_loop;
                     }
                     continue 'main_loop;
@@ -2438,7 +2548,6 @@ fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> boo
 }
 
 #[cfg(not(feature = "use_io_uring"))]
-#[inline]
 #[cold]
 fn do_shrink(buf: &mut BytesMut, default_cap: usize) {
     *buf = BytesMut::with_capacity(default_cap);

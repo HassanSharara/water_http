@@ -897,15 +897,16 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
-    #[cfg(not(feature = "never_send_date_header"))]
     #[inline(always)]
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
+        #[cfg(not(feature = "never_send_date_header"))]
+        {
             let mut sender = self.sender();
             sender.send_status_code(HttpStatusCode::OK);
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
             sender.set_header_ef("Date", date);
-
+        }
     }
     #[inline(always)]
     /// for sending [`&str`] values to the client
@@ -1893,12 +1894,14 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
-    #[cfg(not(feature = "never_send_date_header"))]
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
+        #[cfg(not(feature = "never_send_date_header"))]
+        {
             let mut sender = self.sender();
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
             sender.set_header_ef("Date", date);
+        }
     }
 
     // pub(crate)  fn h1_response_buffer(&mut self,)->Result<&mut BytesMut,()>{
@@ -2218,13 +2221,151 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
 }
 
 
+#[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+pub(crate) struct PlainTcpStream(pub(crate) tokio::io::unix::AsyncFd<std::net::TcpStream>);
+
+#[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl PlainTcpStream {
+    #[inline(always)]
+    pub(crate) fn from_tokio(stream: TcpStream) -> std::io::Result<Self> {
+        let std_stream = stream.into_std()?;
+        Ok(Self(tokio::io::unix::AsyncFd::new(std_stream)?))
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_std(stream: std::net::TcpStream) -> std::io::Result<Self> {
+        Ok(Self(tokio::io::unix::AsyncFd::new(stream)?))
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_std(self) -> std::io::Result<std::net::TcpStream> {
+        Ok(self.0.into_inner())
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::io::Write;
+        self.0.get_mut().write(buf)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_io<R>(
+        &self,
+        interest: tokio::io::Interest,
+        f: impl FnOnce() -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        self.0.try_io(interest, |_| f())
+    }
+
+    #[inline(always)]
+    pub(crate) async fn writable(&self) -> std::io::Result<()> {
+        let _guard = self.0.writable().await?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.0.get_ref().shutdown(std::net::Shutdown::Write)
+    }
+}
+
+#[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl std::os::fd::AsRawFd for PlainTcpStream {
+    #[inline(always)]
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.get_ref().as_raw_fd()
+    }
+}
+
+#[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl AsyncRead for PlainTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use std::io::Read;
+        loop {
+            let mut guard = match self.0.poll_read_ready_mut(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let dst = buf.initialize_unfilled();
+            match guard.get_inner_mut().read(dst) {
+                Ok(n) => {
+                    buf.advance(n);
+                    if n > 0 && n < dst.len() {
+                        guard.clear_ready();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+impl AsyncWrite for PlainTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        use std::io::Write;
+        loop {
+            let mut guard = match self.0.poll_write_ready_mut(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            };
+            match guard.get_inner_mut().write(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(self.0.get_ref().shutdown(std::net::Shutdown::Write))
+    }
+}
+
 pub(crate) enum HttpStream {
     #[cfg(all(all(feature = "support_tls", not(feature = "use_io_uring"))))]
     AsyncSecure(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+    Async(PlainTcpStream),
+    #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
     Async(TcpStream),
 }
 
 impl HttpStream {
+    #[cfg(not(feature = "use_io_uring"))]
+    #[inline(always)]
+    pub(crate) fn from_tokio_tcp(stream: TcpStream) -> Self {
+        #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
+        {
+            HttpStream::Async(PlainTcpStream::from_tokio(stream).expect("AsyncFd::new failed"))
+        }
+        #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
+        {
+            HttpStream::Async(stream)
+        }
+    }
     #[cfg(not(feature = "use_io_uring"))]
     pub fn poll_read<'a>(
         &'a mut self,

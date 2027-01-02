@@ -208,7 +208,7 @@ async fn handle_listener<const H: usize, const Q: usize, Hnd: RequestHandler<H, 
             }
 
             tokio::task::spawn_local(handle_connection(
-                HttpStream::Async(stream),
+                HttpStream::from_tokio_tcp(stream),
                 add,
                 handler.clone(),
             ));

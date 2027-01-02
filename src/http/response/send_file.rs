@@ -467,11 +467,17 @@ async fn read_chunk_owned(file: &Arc<std::fs::File>, left: usize, offset: u64) -
 }
 
 /// Inline Linux `sendfile(2)` helpers (previously referenced a missing `super::sendfile` module).
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring"), not(feature = "use_tokio_send")))]
+type PlainTcpRef<'a> = &'a crate::server::sr_context::PlainTcpStream;
+#[cfg(all(target_os = "linux", not(feature = "use_io_uring"), feature = "use_tokio_send"))]
+type PlainTcpRef<'a> = &'a tokio::net::TcpStream;
+
 #[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
 mod linux_sendfile {
     use std::os::fd::AsRawFd;
+    use super::PlainTcpRef;
 
-    pub fn set_cork(stream: &tokio::net::TcpStream, on: bool) {
+    pub fn set_cork(stream: PlainTcpRef<'_>, on: bool) {
         let val: libc::c_int = if on { 1 } else { 0 };
         unsafe {
             libc::setsockopt(
@@ -484,7 +490,7 @@ mod linux_sendfile {
         }
     }
 
-    pub fn abort(stream: &tokio::net::TcpStream) {
+    pub fn abort(stream: PlainTcpRef<'_>) {
         let linger = libc::linger { l_onoff: 1, l_linger: 0 };
         unsafe {
             libc::setsockopt(
@@ -498,7 +504,7 @@ mod linux_sendfile {
     }
 
     pub async fn send_file(
-        stream: &tokio::net::TcpStream,
+        stream: PlainTcpRef<'_>,
         file: &std::fs::File,
         offset: u64,
         mut len: usize,
@@ -532,7 +538,7 @@ mod linux_sendfile {
 /// the raw socket, None for TLS
 #[cfg(all(target_os = "linux", not(feature = "use_io_uring")))]
 #[allow(unreachable_patterns)]
-fn plain_tcp(stream: &crate::server::HttpStream) -> Option<&tokio::net::TcpStream> {
+fn plain_tcp(stream: &crate::server::HttpStream) -> Option<PlainTcpRef<'_>> {
     match stream {
         crate::server::HttpStream::Async(s) => Some(s),
         _ => None,
