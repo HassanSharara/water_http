@@ -1,4 +1,3 @@
-#[cfg(feature = "use_io_uring")]
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::Deref;
@@ -12,6 +11,8 @@ use tokio::io::{AsyncWrite,AsyncRead,AsyncReadExt,AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
 use tokio_rustls::server::TlsStream;
+// #[cfg(feature = "use_io_uring")]
+// use tokio_uring::BufResult;
 
 
 #[cfg(feature = "debugging")]
@@ -25,19 +26,11 @@ use crate::server::Http1Context;
 use crate::server::matcher::Matcher;
 #[cfg(all(not(feature = "use_only_http1"),not(feature = "use_io_uring")))]
 use crate::server::sr_context::{Http2Context};
-#[cfg(feature = "use_io_uring")]
 use crate::util::contains_ignore_ascii_case;
-
-/// Largest header block accepted before answering 431.
-#[cfg(not(feature = "use_io_uring"))]
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// Pipelined responses are written out once they reach this size.
-#[cfg(not(feature = "use_io_uring"))]
-const RESPONSE_FLUSH_BYTES: usize = 16 * 1024;
 
 pub enum WaterStream {
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
-    TLS(Box<TlsStream<TcpStream>>),
+    TLS(TlsStream<TcpStream>),
 
     #[cfg(feature = "use_io_uring")]
     TOStream(tokio_uring::net::TcpStream),
@@ -105,15 +98,15 @@ impl  ConnectionStream {
                             let handshake
                                 = h2::server::handshake(stream).await;
                             if let Ok(mut connection) = handshake {
+                                let  original_buffer = BytesMut::with_capacity(
+                                    crate::server::EACH_REQUEST_BODY_READING_BUFFER
+                                );
+                                let mut reading_buffer =
+                                    BodyReadingBuffer::new(original_buffer);
+
                                 while let Some(
                                     Ok(batch))
                                     = connection.accept().await {
-                                    // One body buffer per request, so a body never
-                                    // leaks into the next request.
-                                    let mut reading_buffer =
-                                        BodyReadingBuffer::new(BytesMut::with_capacity(
-                                            crate::server::EACH_REQUEST_BODY_READING_BUFFER
-                                        ));
                                     #[cfg(feature = "thread_shared_struct")]
                                         let mut context:HttpContext<Holder,SHARED,HS,QS> =
                                         HttpContext::new(
@@ -124,10 +117,6 @@ impl  ConnectionStream {
                                             ),
                                             &self.address
                                         );
-                                    #[cfg(feature = "thread_shared_struct")]
-                                    {
-                                        context.thread_shared_struct = Some(shared_factory.clone());
-                                    }
 
                                     #[cfg(not(feature = "thread_shared_struct"))]
                                         let mut context:HttpContext<Holder,HS,QS> =
@@ -140,7 +129,8 @@ impl  ConnectionStream {
                                             &self.address
                                         );
 
-                                    match  context.serve_ef(matcher.clone()).await {
+                                    let matcher = matcher.clone();
+                                    match  context.serve_ef(matcher).await {
                                         ServingRequestResults::Stop => {
                                             return;
                                         }
@@ -156,7 +146,7 @@ impl  ConnectionStream {
                 }
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    HttpStream::AsyncSecure(stream)
+                    &mut HttpStream::AsyncSecure(stream)
                     ,&self.address,
                     controller,
                     shared_factory,
@@ -164,10 +154,10 @@ impl  ConnectionStream {
                 ).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    HttpStream::AsyncSecure(stream)
+                    &mut HttpStream::AsyncSecure(stream)
                     ,&self.address,
                     controller,
-                    matcher
+                    matcher.clone()
                 ).await;
 
             }
@@ -245,10 +235,10 @@ impl  ConnectionStream {
 
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    HttpStream::Async(stream),&self.address,controller,shared_factory,matcher).await;
+                    &mut HttpStream::Async(stream),&self.address,controller,shared_factory,matcher).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    HttpStream::Async(stream),&self.address,controller,matcher).await;
+                    &mut HttpStream::Async(stream),&self.address,controller,matcher).await;
             }
         };
 
@@ -274,7 +264,7 @@ impl  ConnectionStream {
         SHARED:Clone + Send + 'static,
         const HS:usize,
         const QS:usize,>
-    (mut stream:HttpStream,peer:&SocketAddr,
+    (stream:&mut HttpStream,peer:&SocketAddr,
      #[cfg(feature = "thread_shared_struct")]
      _controller:&'static  CapsuleWaterController<Holder,SHARED,HS,QS>,
      #[cfg(not(feature = "thread_shared_struct"))]
@@ -288,384 +278,375 @@ impl  ConnectionStream {
     ){
 
         use crate::server::io::buf::{PooledWaterBuffer,PooledBufferType as BufType};
-        #[cfg(feature = "use_io_uring")]
-            let mut er_pool = PooledWaterBuffer::new(BufType::Body);
-        #[cfg(feature = "use_io_uring")]
-            let er  = er_pool.take_inner();
-        #[cfg(feature = "use_io_uring")]
-            let mut rb_pool = PooledWaterBuffer::new(BufType::Read);
-        #[cfg(feature = "use_io_uring")]
-            let mut wb_pool = PooledWaterBuffer::new(BufType::Write);
-        #[cfg(feature = "use_io_uring")]
-            let rb  = rb_pool.take_inner();
-        #[cfg(feature = "use_io_uring")]
-            let wb  = wb_pool.take_inner();
+        let mut er_pool = PooledWaterBuffer::new(BufType::Body);
+        let mut rb_pool = PooledWaterBuffer::new(BufType::Read);
+        let mut wb_pool = PooledWaterBuffer::new(BufType::Write);
+        let er  = er_pool.take_inner();
+        let rb  = rb_pool.take_inner();
+        let wb  = wb_pool.take_inner();
         #[cfg(not(feature = "use_io_uring"))]
         {
-            let mut body = BodyReadingBuffer::empty();
-            let mut reading_buffer_opt: Option<BytesMut> = None;
-            let mut response_buffer_opt: Option<BytesMut> = None;
-            #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                let mut hot_guard = HotConnGuard::new();
+            use futures::FutureExt;
 
-            // Invariant: every queued response has been written before
-            // the next socket read at the top of this loop.
+            let mut each_request_body_reading_buffer =
+                BodyReadingBuffer::new(er);
+            let mut reading_buffer = rb;
+            let mut response_buffer = wb;
+
+
             'main_loop: loop {
-                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                    let mut offload_now = false;
+                reserve_buf(&mut reading_buffer);
 
-                let read_size: usize = match &mut stream {
-                    // Plaintext with nothing buffered. Both buffers stay with the
-                    // connection: faster, at the cost of memory while idle.
-                    HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
-                        #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                            let may_offload = hot_guard.should_offload();
-                        #[cfg(not(all(feature = "distribute_over_local", not(feature = "use_tokio_send"))))]
-                            let may_offload = false;
-
-                        // poll_read, not try_read: after a short read Tokio can wait
-                        // for the next event without an extra recv.
-                        let result = std::future::poll_fn(|cx| {
-                            use std::{pin::Pin, task::Poll};
-                            let mut rb = reading_buffer_opt
-                                .take()
-                                .unwrap_or_else(|| PooledWaterBuffer::new(BufType::Read).take_inner());
-                            reserve_buf(&mut rb);
-                            let (poll, n) = {
-                                let mut dst = tokio::io::ReadBuf::new(rb.chunk_mut());
-                                let poll = AsyncRead::poll_read(Pin::new(&mut *s), cx, &mut dst);
-                                (poll, dst.filled().len())
-                            };
-                            match poll {
-                                Poll::Ready(Ok(())) => Poll::Ready(Ok(Some((n, rb)))),
-                                Poll::Ready(Err(e)) => {
-                                    PooledWaterBuffer::recycle(rb, BufType::Read);
-                                    Poll::Ready(Err(e))
-                                }
-                                Poll::Pending => {
-                                    reading_buffer_opt = Some(rb);
-                                    if may_offload { Poll::Ready(Ok(None)) } else { Poll::Pending }
-                                }
+                let read_size: usize = match stream.poll_read(&mut reading_buffer).now_or_never() {
+                    None => {
+                        if !response_buffer.is_empty() {
+                            if handle_responding(&mut response_buffer, stream).await.is_err() {
+                                break 'main_loop;
                             }
-                        })
-                            .await;
-
-                        match result {
-                            Ok(Some((n, rb))) => {
-                                reading_buffer_opt = Some(rb);
-                                n
-                            }
-                            Ok(None) => {
-                                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                                {
-                                    offload_now = true;
-                                }
-                                0
-                            }
-                            Err(_) => break 'main_loop,
+                        }
+                        match stream.read(&mut reading_buffer).await {
+                            Ok(n)  => n,
+                            _ => break 'main_loop, // Connection closed or error
                         }
                     }
-                    // TLS, or a partially received request.
-                    _ => {
-                        let rb = reading_buffer_opt
-                            .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
-                        reserve_buf(rb);
-                        match stream.read(rb).await {
-                            Ok(n) => n,
-                            Err(_) => break 'main_loop,
-                        }
-                    }
+                    // Case B: Data was already sitting in the OS buffer
+                    Some(Ok(n)) => n,
+                    Some(Err(_)) => break 'main_loop,
                 };
+                {
+                    #[cfg(feature = "debugging")]
+                    {
+                        debug!("new red data is {:?}",String::from_utf8_lossy(reading_buffer.chunk()));
+                    }
+                    // when connection is closed
+                    if read_size == 0 {
+                        if !response_buffer.is_empty() {
+                            _=handle_responding(&mut response_buffer,stream).await
+                        }
+                        break 'main_loop;
+                    }
+                    reading_buffer.advance_mut(read_size);
 
-                #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                if offload_now {
-                    let owned_tcp = match stream {
-                        HttpStream::Async(t) => t,
-                        #[cfg(feature = "support_tls")]
-                        _ => unreachable!(),
-                    };
-                    let Ok(std_tcp) = owned_tcp.into_std() else { return };
-                    match crate::server::local_dist::try_offload(hot_guard.worker_id, std_tcp, *peer) {
-                        Ok(()) => return,
-                        Err(std_tcp) => {
-                            let Ok(tokio_tcp) = TcpStream::from_std(std_tcp) else { return };
-                            // Wait here so a failed offload cannot spin.
-                            if tokio_tcp.readable().await.is_err() {
-                                return;
+
+
+
+                    loop {
+                        let buf_bytes = reading_buffer.chunk();
+
+                        #[cfg(feature = "debugging")]
+                        {
+                            tracing::info!("the new red data is {}",String::from_utf8_lossy(buf_bytes))
+                        }
+
+                        if buf_bytes.is_empty() { break }
+                        #[cfg(feature = "count_connection_parsing_speed")]
+                            let t1 = std::time::SystemTime::now();
+
+                        let request =
+                            IncomingRequest::<HS,QS>::new(buf_bytes);
+                        #[cfg(feature = "count_connection_parsing_speed")]
+                        {
+                            let t2 = std::time::SystemTime::now();
+                            let dif = t2.duration_since(t1);
+                            println!("request from {:?}  parsed in  {:?}",peer,dif);
+
+                        }
+
+
+                        match request {
+                            FormingRequestResult::Success(request) => {
+
+                                #[cfg(feature = "debugging")]
+                                {
+                                    debug!("new request has been received ");
+                                }
+
+                                let total_request_size = request.get_total_headers_length();
+
+                                if let Some(cl) = request.content_length() {
+                                    let config = get_server_config().max_request_size;
+                                    if *cl + total_request_size  >  config {
+                                        let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = stream.write_all(response).await;
+                                        break 'main_loop;
+                                    }
+                                }
+                                let left_bytes = &buf_bytes[total_request_size..];
+                                #[cfg(feature = "debugging")]
+                                debug!("left bytes {:?}",String::from_utf8_lossy(left_bytes));
+                                #[cfg(feature = "thread_shared_struct")]
+                                    let mut context = HttpContext::<Holder,SHARED, HS, QS>::new(
+                                    Protocol::Http1(Http1Context::new(stream,
+                                                                      &mut response_buffer,
+                                                                      &mut each_request_body_reading_buffer,
+                                                                      left_bytes,
+                                                                      request)),
+                                    peer
+                                );
+
+                                #[cfg(not(feature = "thread_shared_struct"))]
+                                    let mut context = HttpContext::<Holder, HS, QS>::new(
+                                    Protocol::Http1(Http1Context::new(
+                                        stream,
+                                        &mut response_buffer,
+                                        &mut each_request_body_reading_buffer,
+                                        left_bytes,
+                                        request
+                                    )
+                                    ),
+                                    peer
+                                );
+
+                                #[cfg(feature = "thread_shared_struct")]
+                                {
+                                    context.thread_shared_struct = Some(shared_factory.clone());
+                                }
+
+                                #[cfg( feature = "count_connection_parsing_speed")]
+                                    let t1 = std::time::SystemTime::now();
+
+
+                                _= match  context.serve_ef(matcher.clone()).await {
+
+                                    ServingRequestResults::Stop => { break 'main_loop; }
+
+                                    ServingRequestResults::Done => {
+
+                                        #[cfg( feature = "count_connection_parsing_speed")]
+                                        {
+                                            let end = std::time::SystemTime::now();
+                                            println!("request from {:?}  served in {:?}",
+                                                     peer,
+                                                     end.duration_since(t1)
+                                            );
+                                        }
+
+                                        #[cfg(not(feature = "never_close_connections"))]
+                                        {
+
+
+                                            let connection = context.get_from_headers("Connection").unwrap_or(
+                                                Cow::Borrowed("")
+                                            );
+
+                                            #[cfg(not(feature = "close_if_not_keep_alive"))]
+                                            {
+                                                if contains_ignore_ascii_case(connection.as_ref(),"Close") {
+                                                    if !response_buffer.is_empty() {
+                                                        _= flush_and_shutdown_write(&mut response_buffer,stream).await;
+                                                    }
+                                                    break 'main_loop;
+                                                }
+                                            }
+
+                                            #[cfg(feature = "close_if_not_keep_alive")]
+                                            {
+                                                if !contains_ignore_ascii_case(connection.as_ref(),"Keep-Alive") {
+                                                    if !response_buffer.is_empty() {
+                                                        _= crate::server::connection::handle_responding(&mut response_buffer, stream).await;
+                                                    }
+                                                    break 'main_loop;
+                                                }
+                                            }
+                                        }
+
+
+
+
+                                        let content_length = context.content_length();
+
+                                        match content_length {
+                                            None => {
+                                                #[cfg(feature = "accept_transfer_chunked")]
+                                                if let Some(h) = context.get_from_headers("Transfer-Encoding"){
+                                                    if h.contains("chunked") {
+                                                        drop(h);
+                                                        #[cfg(feature = "debugging")]
+                                                        {
+                                                            debug!("request completed by chunked");
+                                                        }
+                                                        reading_buffer.clear();
+                                                        each_request_body_reading_buffer.clear();
+                                                        continue;
+                                                    }
+                                                }
+
+                                                reading_buffer.advance(total_request_size);
+                                                if reading_buffer.is_empty() { reading_buffer.clear(); continue 'main_loop ;}
+                                                continue;
+                                            }
+                                            Some(content_length) => {
+
+                                                let content_length = *content_length;
+                                                reading_buffer.advance(total_request_size);
+                                                let mut rem = content_length;
+                                                if rem == 0 { continue }
+                                                // advancing reading buffer length if there is remaining
+                                                let read_buff_len = reading_buffer.len();
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    tracing::info!("\
+                                                  \
+                                                  \
+                                                  consumed {}  advanced bytes : {} remaining after serving request with content length {} while reading\
+                                                   buffer is {} while extended bytes is {}"
+                                                      ,
+                                                      each_request_body_reading_buffer.bytes_red_by_buffer,
+                                                      each_request_body_reading_buffer.advanced_bytes,
+                                                    rem,
+                                                      read_buff_len,
+                                                      each_request_body_reading_buffer.extended_bytes,
+                                                  );
+                                                }
+
+
+                                                if read_buff_len > 0 {
+                                                    let td = rem.min(read_buff_len);
+                                                    rem -= td;
+                                                    reading_buffer.advance(td);
+                                                    if rem == 0 {
+                                                        each_request_body_reading_buffer.clear();
+                                                        continue
+                                                    }
+                                                }
+
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("start advancing extended bytes which is {}",each_request_body_reading_buffer.extended_bytes);
+                                                }
+
+                                                while each_request_body_reading_buffer.extended_bytes > 0 {
+                                                    if each_request_body_reading_buffer.advanced_bytes > 0 {
+                                                        let td = each_request_body_reading_buffer.extended_bytes.min(
+                                                            each_request_body_reading_buffer.advanced_bytes
+                                                        );
+                                                        each_request_body_reading_buffer.extended_bytes -= td;
+                                                        each_request_body_reading_buffer.advanced_bytes -= td;
+                                                        continue
+                                                    }
+                                                    each_request_body_reading_buffer
+                                                        .advance(each_request_body_reading_buffer.extended_bytes);
+                                                    each_request_body_reading_buffer.advanced_bytes -=  each_request_body_reading_buffer.extended_bytes;
+                                                    each_request_body_reading_buffer.extended_bytes = 0;
+                                                    break
+                                                }
+
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("end advancing extended bytes ! ");
+                                                    tracing::info!("\
+                                                  \
+                                                  \
+                                                  consumed {}  advanced bytes : {} remaining after serving request with content length {} while reading \
+                                                   buffer is {} while extended bytes is {} while body buffer len is {}"
+                                                      ,
+                                                      each_request_body_reading_buffer.bytes_red_by_buffer,
+                                                      each_request_body_reading_buffer.advanced_bytes,
+                                                      rem,
+                                                      reading_buffer.len(),
+                                                      each_request_body_reading_buffer.extended_bytes,
+                                                      each_request_body_reading_buffer.len(),
+                                                  );
+                                                }
+
+                                                if each_request_body_reading_buffer.advanced_bytes > 0 {
+                                                    let t = each_request_body_reading_buffer.advanced_bytes.min(rem);
+                                                    rem-=t;
+                                                }
+                                                if rem == 0 {
+                                                    reading_buffer.extend_from_slice(each_request_body_reading_buffer.chunk());
+                                                    each_request_body_reading_buffer.clear();
+                                                    continue
+                                                }
+                                                if each_request_body_reading_buffer.len() >  0 {
+                                                    let l = rem.min(each_request_body_reading_buffer.len());
+                                                    rem-=l;
+                                                    each_request_body_reading_buffer.advance(l);
+                                                    if rem == 0 {
+                                                        if each_request_body_reading_buffer.len() > 0 {
+                                                            reading_buffer.extend_from_slice(each_request_body_reading_buffer.chunk());
+                                                        }
+                                                        each_request_body_reading_buffer.clear();
+                                                        continue
+                                                    }
+                                                }
+                                                each_request_body_reading_buffer.clear();
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("start draining remaining content length while rem is {rem}");
+                                                }
+                                                while rem > 0 {
+
+                                                    let r = match stream {
+                                                        #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+                                                        HttpStream::AsyncSecure(s) => {
+                                                            s.read(reading_buffer.chunk_mut()).await
+                                                        }
+                                                        HttpStream::Async(s) => {
+                                                            let r = s.read(reading_buffer.chunk_mut()).await;
+
+                                                            r
+
+                                                        }
+
+                                                    };
+                                                    if let Ok( r) = r {
+                                                        reading_buffer.advance_mut(r);
+                                                        let l = r.min(rem);
+                                                        rem -= l;
+                                                        reading_buffer.advance(l);
+                                                    } else {                         break 'main_loop; }
+                                                }
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("[end] draining remaining content length");
+                                                }
+                                            }
+
+                                        }
+
+
+                                        continue;
+                                    }
+                                };
+
+
                             }
-                            stream = HttpStream::Async(tokio_tcp);
+                            FormingRequestResult::ReadMore => {
+                                #[cfg(feature = "debugging")]
+                                {
+                                    tracing::info!("incoming request is not enough: now we need to read more ");
+                                }
+                                continue 'main_loop;
+                            }
+                            FormingRequestResult::Err(_e) => {
+
+                                #[cfg(feature = "debugging")]
+                                {
+                                    tracing::error!("incoming request has error {:?} \n the request is {:?}",_e,
+                                    String::from_utf8_lossy(reading_buffer.chunk())
+                                  );
+                                }
+                                break 'main_loop
+                            }
+                        }
+                    }
+
+                    if   !response_buffer.is_empty() {
+                        if  handle_responding(&mut response_buffer,stream).await.is_err() {
+                            break 'main_loop;
                         }
                     }
                     continue 'main_loop;
                 }
-
-                if read_size == 0 {
-                    break 'main_loop;
-                }
-                let reading_buffer = reading_buffer_opt
-                    .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Read).take_inner());
-                let response_buffer = response_buffer_opt
-                    .get_or_insert_with(|| PooledWaterBuffer::new(BufType::Write).take_inner());
-                reading_buffer.advance_mut(read_size);
-
-                // Serve every complete request already buffered (pipelining).
-                while !reading_buffer.is_empty() {
-                    if response_buffer.len() >= RESPONSE_FLUSH_BYTES
-                        && handle_responding(response_buffer, &mut stream).await.is_err()
-                    {
-                        break 'main_loop;
-                    }
-
-                    let buf_bytes = reading_buffer.chunk();
-
-                    #[cfg(feature = "debugging")]
-                    {
-                        debug!("buffered data {:?}",String::from_utf8_lossy(buf_bytes));
-                    }
-
-                    #[cfg(feature = "count_connection_parsing_speed")]
-                        let parse_start = std::time::Instant::now();
-                    let parsed = IncomingRequest::<HS,QS>::new(buf_bytes);
-                    #[cfg(feature = "count_connection_parsing_speed")]
-                    println!("request from {:?}  parsed in  {:?}",peer,parse_start.elapsed());
-
-                    let request = match parsed {
-                        FormingRequestResult::Success(request) => request,
-                        FormingRequestResult::ReadMore => {
-                            if reading_buffer.len() > MAX_HEADER_BYTES {
-                                response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                flush_and_shutdown_write(response_buffer, &mut stream).await;
-                                break 'main_loop;
-                            }
-                            // Leave this loop so earlier responses are written first.
-                            break;
-                        }
-                        FormingRequestResult::Err(_e) => {
-                            #[cfg(feature = "debugging")]
-                            {
-                                tracing::error!("incoming request has error {:?}",_e);
-                            }
-                            response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            flush_and_shutdown_write(response_buffer, &mut stream).await;
-                            break 'main_loop;
-                        }
-                    };
-
-                    let header_len = request.get_total_headers_length();
-                    let declared = request.content_length().map(|cl| *cl);
-
-                    if declared.is_some_and(|cl| cl.saturating_add(header_len) > get_server_config().max_request_size) {
-                        response_buffer.extend_from_slice(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                        flush_and_shutdown_write(response_buffer, &mut stream).await;
-                        break 'main_loop;
-                    }
-                    if !request.headers().has_host {
-                        response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                        flush_and_shutdown_write(response_buffer, &mut stream).await;
-                        break 'main_loop;
-                    }
-
-                    let left_bytes = &buf_bytes[header_len..];
-                    if declared.is_some_and(|cl| left_bytes.len() < cl)
-                        && request.headers().get_as_bytes("Expect")
-                        .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
-                    {
-                        response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                        if handle_responding(response_buffer, &mut stream).await.is_err() {
-                            break 'main_loop;
-                        }
-                    }
-
-                    // The block ends the context's borrows before the buffers are touched.
-                    // None means the handler asked to stop.
-                    let outcome = {
-                        #[cfg(feature = "thread_shared_struct")]
-                            let mut context = HttpContext::<Holder,SHARED, HS, QS>::new(
-                            Protocol::Http1(Http1Context::new(
-                                &mut stream, response_buffer, &mut body, left_bytes, request,
-                            )),
-                            peer
-                        );
-                        #[cfg(not(feature = "thread_shared_struct"))]
-                            let mut context = HttpContext::<Holder, HS, QS>::new(
-                            Protocol::Http1(Http1Context::new(
-                                &mut stream, response_buffer, &mut body, left_bytes, request,
-                            )),
-                            peer
-                        );
-                        #[cfg(feature = "thread_shared_struct")]
-                        {
-                            context.thread_shared_struct = Some(shared_factory.clone());
-                        }
-
-                        #[cfg(feature = "count_connection_parsing_speed")]
-                            let serve_start = std::time::Instant::now();
-
-                        match context.serve_ef(matcher.clone()).await {
-                            ServingRequestResults::Stop => None,
-                            ServingRequestResults::Done => {
-                                #[cfg(feature = "count_connection_parsing_speed")]
-                                println!("request from {:?}  served in {:?}",peer,serve_start.elapsed());
-
-                                #[allow(unused_mut)]
-                                    let mut close = false;
-                                #[cfg(not(feature = "never_close_connections"))]
-                                {
-                                    let value = context.get_from_headers_as_bytes("Connection").unwrap_or(&[]);
-                                    #[cfg(not(feature = "close_if_not_keep_alive"))]
-                                    {
-                                        close = bytes_contains_ignore_ascii_case(value, b"close");
-                                    }
-                                    #[cfg(feature = "close_if_not_keep_alive")]
-                                    {
-                                        close = !bytes_contains_ignore_ascii_case(value, b"keep-alive");
-                                    }
-                                }
-                                let length = context.content_length().map(|cl| *cl);
-                                let mut chunked = false;
-                                if let Some(te) = context.get_from_headers_as_bytes("Transfer-Encoding") {
-                                    chunked = is_chunked(te);
-                                    // Unknown coding, or two conflicting lengths: never reuse.
-                                    if !chunked || length.is_some() {
-                                        close = true;
-                                    }
-                                }
-                                Some((close, length.unwrap_or(0), chunked))
-                            }
-                        }
-                    };
-
-                    let Some((close, content_length, chunked)) = outcome else {
-                        // Responses to earlier pipelined requests must still go out.
-                        if !response_buffer.is_empty() {
-                            let _ = handle_responding(response_buffer, &mut stream).await;
-                        }
-                        break 'main_loop;
-                    };
-
-                    #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
-                    hot_guard.record_request();
-
-                    if close {
-                        flush_and_shutdown_write(response_buffer, &mut stream).await;
-                        break 'main_loop;
-                    }
-
-                    // Chunked: find where the body ends, so the connection can be reused.
-                    if chunked {
-                        let mut scanner = ChunkScanner::new(get_server_config().max_request_size);
-                        let Ok((used, mut done)) = scanner.feed(&reading_buffer.chunk()[header_len..]) else {
-                            flush_and_shutdown_write(response_buffer, &mut stream).await;
-                            break 'main_loop;
-                        };
-                        reading_buffer.advance(header_len + used);
-
-                        // Then whatever the handler read from the socket.
-                        let from_socket = body.bytes_red_by_buffer;
-                        if from_socket > 0 {
-                            let len = body.len();
-                            if from_socket > len {
-                                // Part of it is gone, so the end cannot be verified.
-                                flush_and_shutdown_write(response_buffer, &mut stream).await;
-                                break 'main_loop;
-                            }
-                            let mut tail = &body.chunk()[len - from_socket..];
-                            if !done {
-                                let Ok((used, finished)) = scanner.feed(tail) else {
-                                    flush_and_shutdown_write(response_buffer, &mut stream).await;
-                                    break 'main_loop;
-                                };
-                                tail = &tail[used..];
-                                done = finished;
-                            }
-                            reading_buffer.extend_from_slice(tail);
-                        }
-                        body.clear();
-
-                        if !done && !response_buffer.is_empty()
-                            && handle_responding(response_buffer, &mut stream).await.is_err()
-                        {
-                            break 'main_loop;
-                        }
-                        while !done {
-                            reserve_buf(reading_buffer);
-                            let n = match stream.read(reading_buffer).await {
-                                Ok(0) | Err(_) => break 'main_loop,
-                                Ok(n) => n,
-                            };
-                            reading_buffer.advance_mut(n);
-                            let Ok((used, finished)) = scanner.feed(reading_buffer.chunk()) else {
-                                break 'main_loop;
-                            };
-                            reading_buffer.advance(used);
-                            done = finished;
-                        }
-                        continue;
-                    }
-
-                    // Consume the headers and the part of the body that came with them.
-                    let in_buffer = content_length.min(reading_buffer.len() - header_len);
-                    reading_buffer.advance(header_len + in_buffer);
-
-                    // `need`: body bytes that were still on the socket when serving began.
-                    // `from_socket`: bytes the handler read from it (copies of
-                    // `left_bytes` are not counted).
-                    let need = content_length - in_buffer;
-                    let from_socket = body.bytes_red_by_buffer;
-
-                    // Anything read past this body starts the next request.
-                    let excess = from_socket.saturating_sub(need);
-                    if excess > 0 {
-                        let len = body.len();
-                        if excess > len {
-                            // The handler consumed part of the next request.
-                            flush_and_shutdown_write(response_buffer, &mut stream).await;
-                            break 'main_loop;
-                        }
-                        reading_buffer.extend_from_slice(&body.chunk()[len - excess..]);
-                    }
-                    body.clear();
-
-                    // Drain the part of the body the handler never read.
-                    let mut rem = need.saturating_sub(from_socket);
-                    if rem > 0 && !response_buffer.is_empty()
-                        && handle_responding(response_buffer, &mut stream).await.is_err()
-                    {
-                        break 'main_loop;
-                    }
-                    while rem > 0 {
-                        reserve_buf(reading_buffer);
-                        let n = match stream.read(reading_buffer).await {
-                            Ok(0) | Err(_) => break 'main_loop,
-                            Ok(n) => n,
-                        };
-                        reading_buffer.advance_mut(n);
-                        let used = n.min(rem);
-                        reading_buffer.advance(used);
-                        rem -= used;
-                    }
-                }
-
-                // One write for all responses produced by this read.
-                if !response_buffer.is_empty()
-                    && handle_responding(response_buffer, &mut stream).await.is_err()
-                {
-                    break 'main_loop;
-                }
             }
-
-            body.clear();
-            if let Some(rb) = reading_buffer_opt.take() {
-                PooledWaterBuffer::recycle(rb, BufType::Read);
-            }
-            if let Some(wb) = response_buffer_opt.take() {
-                PooledWaterBuffer::recycle(wb, BufType::Write);
-            }
+            PooledWaterBuffer::recycle(each_request_body_reading_buffer.buffer,BufType::Body);
+            PooledWaterBuffer::recycle(reading_buffer,BufType::Read);
+            PooledWaterBuffer::recycle(response_buffer,BufType::Write);
         }
 
 
 
-        // NOTE: io_uring path kept as it was; it was not reworked or tested.
         #[cfg(feature = "use_io_uring")]
         {
 
@@ -697,6 +678,7 @@ impl  ConnectionStream {
                     }
                     loop {
                         let buf_bytes = reading_buffer.chunk();
+                        // each_request_body_reading_buffer.clear();
                         #[cfg(feature = "debugging")]
                         {
                             tracing::info!("the new red data is {}",String::from_utf8_lossy(buf_bytes))
@@ -741,24 +723,6 @@ impl  ConnectionStream {
                                     }
                                 }
                                 let left_bytes = &buf_bytes[total_request_size..];
-
-                                if !request.headers().has_host {
-                                    response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                    crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
-                                    break 'main_loop;
-                                }
-
-                                if let Some(&cl) = request.content_length() {
-                                    if left_bytes.len() < cl
-                                        && request.headers().get_as_bytes("Expect")
-                                        .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
-                                    {
-                                        response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                        if crate::server::connection::handle_responding(&mut response_buffer, stream).await.is_err() {
-                                            break 'main_loop;
-                                        }
-                                    }
-                                }
 
                                 #[cfg(feature = "debugging")]
                                 debug!("left bytes {:?}",String::from_utf8_lossy(left_bytes));
@@ -870,6 +834,21 @@ impl  ConnectionStream {
                                                 if rem == 0 { continue }
                                                 // advancing reading buffer length if there is remaining
                                                 let read_buff_len = reading_buffer.len();
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    tracing::info!("\
+                                                  \
+                                                  \
+                                                  consumed {}  advanced bytes : {} remaining after serving request with content length {} while reading\
+                                                   buffer is {} while extended bytes is {}"
+                                                      ,
+                                                      each_request_body_reading_buffer.bytes_red_by_buffer,
+                                                      each_request_body_reading_buffer.advanced_bytes,
+                                                    rem,
+                                                      read_buff_len,
+                                                      each_request_body_reading_buffer.extended_bytes,
+                                                  );
+                                                }
 
 
                                                 if read_buff_len > 0 {
@@ -880,6 +859,11 @@ impl  ConnectionStream {
                                                         each_request_body_reading_buffer.clear();
                                                         continue
                                                     }
+                                                }
+
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("start advancing extended bytes which is {}",each_request_body_reading_buffer.extended_bytes);
                                                 }
 
                                                 while each_request_body_reading_buffer.extended_bytes > 0 {
@@ -896,6 +880,24 @@ impl  ConnectionStream {
                                                     each_request_body_reading_buffer.advanced_bytes -=  each_request_body_reading_buffer.extended_bytes;
                                                     each_request_body_reading_buffer.extended_bytes = 0;
                                                     break
+                                                }
+
+                                                #[cfg(feature = "debugging")]
+                                                {
+                                                    debug!("end advancing extended bytes ! ");
+                                                    tracing::info!("\
+                                                  \
+                                                  \
+                                                  consumed {}  advanced bytes : {} remaining after serving request with content length {} while reading \
+                                                   buffer is {} while extended bytes is {} while body buffer len is {}"
+                                                      ,
+                                                      each_request_body_reading_buffer.bytes_red_by_buffer,
+                                                      each_request_body_reading_buffer.advanced_bytes,
+                                                      rem,
+                                                      reading_buffer.len(),
+                                                      each_request_body_reading_buffer.extended_bytes,
+                                                      each_request_body_reading_buffer.len(),
+                                                  );
                                                 }
 
                                                 if each_request_body_reading_buffer.advanced_bytes > 0 {
@@ -938,7 +940,6 @@ impl  ConnectionStream {
                                                         }
                                                     };
                                                     if let Ok( r) = r {
-                                                        if r == 0 { break 'main_loop; }
                                                         let l = r.min(rem);
                                                         rem -= l;
                                                         reading_buffer.advance(l);
@@ -973,9 +974,7 @@ impl  ConnectionStream {
                                     String::from_utf8_lossy(reading_buffer.chunk())
                                   );
                                 }
-                                response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
-                                break 'main_loop
+                                break 'main_loop;
 
                             }
                         }
@@ -1052,204 +1051,16 @@ pub (crate) async fn handle_responding<'e,
     if let Err(_) = stream.write_all(&response_buf).await {
         return Err("can not write data to given buffer");
     }
-    if let Err(_) = stream.flush().await {
-        return Err("can not flush data to stream");
-    }
     response_buf.clear();
-    let conf = crate::server::get_server_config();
-    shrink_if_bloated(
-        response_buf,
-        conf.max_buffer_size_for_cache_writing_buffers.max(64 * 1024),
-        conf.default_write_buffer_size,
-    );
     Ok(())
 }
 
-#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
-struct HotConnGuard {
-    reqs: u32,
-    is_hot: bool,
-    worker_id: usize,
-    has_worker: bool,
-}
-
-#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
-impl HotConnGuard {
-    const HOT_THRESHOLD: u32 = 256;
-
-    #[inline(always)]
-    fn new() -> Self {
-        match crate::server::local_dist::worker_id() {
-            Some(worker_id) => Self {
-                reqs: 0,
-                is_hot: false,
-                worker_id,
-                has_worker: true,
-            },
-            None => Self {
-                reqs: 0,
-                is_hot: false,
-                worker_id: 0,
-                has_worker: false,
-            },
-        }
-    }
-
-    #[inline(always)]
-    fn record_request(&mut self) {
-        if !self.has_worker || self.is_hot {
-            return;
-        }
-        self.reqs += 1;
-        if self.reqs >= Self::HOT_THRESHOLD {
-            self.is_hot = true;
-            crate::server::local_dist::inc_hot(self.worker_id);
-        }
-    }
-
-    #[inline(always)]
-    fn should_offload(&self) -> bool {
-        self.is_hot && crate::server::local_dist::hot_count(self.worker_id) > 1
-    }
-}
-
-#[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
-impl Drop for HotConnGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.is_hot {
-            crate::server::local_dist::dec_hot(self.worker_id);
-        }
-    }
-}
-
-#[cfg(not(feature = "use_io_uring"))]
-#[inline(always)]
-fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle_lower.len() {
-        return false;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
-#[cfg(not(feature = "use_io_uring"))]
-#[inline(always)]
-fn is_chunked(value: &[u8]) -> bool {
-    // "chunked" must be the last coding in the list.
-    value
-        .rsplit(|&b| b == b',')
-        .next()
-        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"chunked"))
-}
-
-/// Finds the end of a chunked body without decoding or copying it.
-/// Input may arrive split at any byte.
-#[cfg(not(feature = "use_io_uring"))]
-struct ChunkScanner {
-    state: ChunkState,
-    seen: usize,
-    limit: usize,
-}
-
-#[cfg(not(feature = "use_io_uring"))]
-#[derive(Clone, Copy)]
-enum ChunkState {
-    Size { size: usize, digits: bool, extension: bool },
-    SizeLf(usize),
-    Data(usize),
-    DataCr,
-    DataLf,
-    TrailerStart,
-    TrailerLine,
-    TrailerLf,
-    EndLf,
-}
-
-#[cfg(not(feature = "use_io_uring"))]
-impl ChunkScanner {
-    const START: ChunkState = ChunkState::Size { size: 0, digits: false, extension: false };
-
-    #[inline(always)]
-    fn new(limit: usize) -> Self {
-        Self { state: Self::START, seen: 0, limit }
-    }
-
-    /// Returns how many bytes belong to the body and whether it is complete.
-    /// An error means the framing is invalid or the body is too large.
-    fn feed(&mut self, data: &[u8]) -> Result<(usize, bool), ()> {
-        use ChunkState::*;
-        let mut i = 0;
-        let mut done = false;
-        while i < data.len() && !done {
-            if let Data(left) = self.state {
-                let take = left.min(data.len() - i);
-                i += take;
-                self.state = if take == left { DataCr } else { Data(left - take) };
-                continue;
-            }
-            let byte = data[i];
-            i += 1;
-            self.state = match (self.state, byte) {
-                (Size { size, digits: true, .. }, b'\r') => SizeLf(size),
-                (Size { extension: true, .. }, b'\n') => return Err(()),
-                (Size { extension: true, .. }, _) => self.state,
-                (Size { size, digits: true, .. }, b';') => Size { size, digits: true, extension: true },
-                (Size { size, .. }, _) => {
-                    let digit = (byte as char).to_digit(16).ok_or(())? as usize;
-                    let size = size.checked_mul(16).and_then(|s| s.checked_add(digit)).ok_or(())?;
-                    Size { size, digits: true, extension: false }
-                }
-                (SizeLf(0), b'\n') => TrailerStart,
-                (SizeLf(size), b'\n') => Data(size),
-                (DataCr, b'\r') => DataLf,
-                (DataLf, b'\n') => Self::START,
-                (TrailerStart, b'\r') => EndLf,
-                (TrailerStart | TrailerLine, b'\n') => return Err(()),
-                (TrailerLine, b'\r') => TrailerLf,
-                (TrailerStart | TrailerLine, _) => TrailerLine,
-                (TrailerLf, b'\n') => TrailerStart,
-                (EndLf, b'\n') => {
-                    done = true;
-                    EndLf
-                }
-                _ => return Err(()),
-            };
-        }
-        self.seen = self.seen.saturating_add(i);
-        if self.seen > self.limit {
-            return Err(());
-        }
-        Ok((i, done))
-    }
-}
-
-#[cfg(not(feature = "use_io_uring"))]
-#[inline(always)]
-fn shrink_if_bloated(buf: &mut BytesMut, max_cap: usize, default_cap: usize) {
-    if buf.cap() > max_cap {
-        *buf = BytesMut::with_capacity(default_cap);
-    }
-}
 
 //
 #[inline(always)]
 pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
     if buffer.is_empty() {
         buffer.reset();
-        #[cfg(not(feature = "use_io_uring"))]
-        {
-            let conf = crate::server::get_server_config();
-            shrink_if_bloated(
-                buffer,
-                conf.max_buffer_size_for_cache_reading_buffers.max(64 * 1024),
-                conf.default_read_buffer_size,
-            );
-        }
         return
     }
 
@@ -1262,10 +1073,7 @@ pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
 
 #[derive(Debug)]
 pub (crate) struct BodyReadingBuffer {
-    #[cfg(feature = "use_io_uring")]
     buffer:BytesMut,
-    #[cfg(not(feature = "use_io_uring"))]
-    buffer:Option<BytesMut>,
     pub (crate ) bytes_red_by_buffer:usize,
     pub (crate ) extended_bytes:usize,
     pub (crate ) advanced_bytes:usize,
@@ -1273,29 +1081,12 @@ pub (crate) struct BodyReadingBuffer {
 
 
 impl BodyReadingBuffer {
-    #[cfg(not(feature = "use_io_uring"))]
-    #[inline(always)]
-    pub(crate) fn empty() -> Self {
-        Self {
-            buffer: None,
-            bytes_red_by_buffer: 0,
-            extended_bytes: 0,
-            advanced_bytes: 0,
-        }
-    }
 
-    #[cfg(not(feature = "use_io_uring"))]
-    #[inline(always)]
-    fn buf_mut(&mut self) -> &mut BytesMut {
-        use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
-        self.buffer.get_or_insert_with(|| PooledWaterBuffer::new(BufType::Body).take_inner())
-    }
+
+
 
     pub (crate) fn reserve(&mut self,len:usize){
-        #[cfg(feature = "use_io_uring")]
         self.buffer.reserve(len);
-        #[cfg(not(feature = "use_io_uring"))]
-        self.buf_mut().reserve(len);
     }
 
     pub (crate) fn default_reserve(&mut self){
@@ -1303,14 +1094,16 @@ impl BodyReadingBuffer {
             .max( 1024);
         self.reserve(l);
     }
+    // #[inline(always)]
+    // pub (crate) fn capacity(&self) -> usize {
+    //     self.buffer.cap()
+    // }
+
 
     #[inline(always)]
     pub (crate) fn new(buffer:BytesMut)->Self{
         Self {
-            #[cfg(feature = "use_io_uring")]
             buffer,
-            #[cfg(not(feature = "use_io_uring"))]
-            buffer: Some(buffer),
             bytes_red_by_buffer:0,
             extended_bytes:0,
             advanced_bytes:0
@@ -1320,14 +1113,8 @@ impl BodyReadingBuffer {
 
     #[inline(always)]
     pub (crate) fn clear(&mut self){
-        #[cfg(feature = "use_io_uring")]
         self.buffer.clear();
-        #[cfg(not(feature = "use_io_uring"))]
-        if let Some(mut buf) = self.buffer.take() {
-            use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
-            buf.clear();
-            PooledWaterBuffer::recycle(buf, BufType::Body);
-        }
+        // println!("buffer info {} {} {}",self.extended_bytes,self.bytes_red_by_buffer,self.advanced_bytes);
         self.extended_bytes = 0;
         self.bytes_red_by_buffer = 0;
         self.advanced_bytes = 0;
@@ -1336,11 +1123,12 @@ impl BodyReadingBuffer {
     #[inline(always)]
     pub (crate) fn extend_from_slice(&mut self,slice:&[u8]) {
         self.extended_bytes += slice.len();
-        #[cfg(feature = "use_io_uring")]
         self.buffer.extend_from_slice(slice);
-        #[cfg(not(feature = "use_io_uring"))]
-        self.buf_mut().extend_from_slice(slice);
     }
+
+
+
+
 
 
     #[cfg(feature = "use_io_uring")]
@@ -1368,33 +1156,22 @@ impl BodyReadingBuffer {
         return Err(());
     }
 
+
+    #[inline(always)]
+    pub (crate) async fn read_len<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream,n:u64) ->  tokio::io::Result<usize> {
+        self.buffer.reserve(n as usize);
+        self.read_buf(stream).await
+    }
     #[cfg(not(feature = "use_io_uring"))]
     #[inline(always)]
     pub (crate) async fn read_buf<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream) ->  tokio::io::Result<usize>
     {
-        let buf = self.buf_mut();
-        let res =  stream.read_buf(buf).await;
+        // reserve_buf(&mut self.buffer);
+        let res =  stream.read_buf(&mut self.buffer).await;
         if let Ok(s) = res {
             #[cfg(feature = "debugging")]
             {
-                debug!("the red data from buffer is {} {} ", self.len(), String::from_utf8_lossy(self.chunk()))
-            }
-            self.bytes_red_by_buffer +=s;
-        }
-        res
-    }
-
-
-    #[cfg(not(feature = "use_io_uring"))]
-    #[inline(always)]
-    pub (crate) async fn read_len<Stream:AsyncRead + Unpin, >(&mut self,stream:&mut Stream,t:u64) ->  tokio::io::Result<usize>
-    {
-        let buf = self.buf_mut();
-        let res =  stream.take(t).read_buf(buf).await;
-        if let Ok(s) = res {
-            #[cfg(feature = "debugging")]
-            {
-                debug!("the red data from buffer is {} {} ", self.len(), String::from_utf8_lossy(self.chunk()))
+                debug!("the red data from buffer is {} {} ",self.buffer.len(),String::from_utf8_lossy(&self.buffer))
             }
             self.bytes_red_by_buffer +=s;
         }
@@ -1425,10 +1202,7 @@ async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut H
 impl AsRef<[u8]> for  BodyReadingBuffer {
     #[inline(always)]
     fn as_ref(&self) -> &[u8] {
-        #[cfg(feature = "use_io_uring")]
-        { self.buffer.as_ref() }
-        #[cfg(not(feature = "use_io_uring"))]
-        { self.buffer.as_ref().map_or(&[], |b| b.as_ref()) }
+        self.buffer.as_ref()
     }
 }
 
@@ -1446,31 +1220,20 @@ impl Buf for BodyReadingBuffer {
     #[inline(always)]
 
     fn remaining(&self) -> usize {
-        #[cfg(feature = "use_io_uring")]
-        { self.buffer.remaining() }
-        #[cfg(not(feature = "use_io_uring"))]
-        { self.buffer.as_ref().map_or(0, |b| b.remaining()) }
+        self.buffer.remaining()
     }
 
     #[inline(always)]
 
     fn chunk(&self) -> &[u8] {
-        #[cfg(feature = "use_io_uring")]
-        { self.buffer.chunk() }
-        #[cfg(not(feature = "use_io_uring"))]
-        { self.buffer.as_ref().map_or(&[], |b| b.chunk()) }
+        self.buffer.chunk()
     }
 
     #[inline(always)]
 
     fn advance(&mut self, cnt: usize) {
         self.advanced_bytes +=cnt;
-        #[cfg(feature = "use_io_uring")]
-        self.buffer.advance(cnt);
-        #[cfg(not(feature = "use_io_uring"))]
-        if let Some(buf) = self.buffer.as_mut() {
-            buf.advance(cnt);
-        }
+        self.buffer.advance(cnt)
     }
 }
 
