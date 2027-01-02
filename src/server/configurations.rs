@@ -164,7 +164,7 @@ pub struct ServerConfigurations {
     /// the default value for encoding logic [`EncodingLogic::None`]
     pub (crate) responding_encoding_configurations:EncodingConfigurations,
 
-    #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+    #[cfg(feature = "support_tls")]
     /// - if you need your server to support tls or ssl encryption
     /// just provide the path of your [private.key] and [certificate.cer]
     /// and also you can provide [ca_bundle.cert]
@@ -181,7 +181,7 @@ pub struct ServerConfigurations {
     pub nodelay:bool,
 
 
-    #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+    #[cfg(feature = "support_tls")]
     /// - specify where should the system apply tls protocol on which ports
     /// the default value is ['443']
     pub tls_ports:Vec<u16>,
@@ -231,7 +231,7 @@ pub struct ServerConfigurations {
     pub on_accept_connection: Option<OnAcceptCallback>,
 }
 
-#[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+#[cfg(feature = "support_tls")]
 /// - struct for parsing tls certificates resources files paths
 ///  to  [ServerConfigurations]
 pub struct TLSCertificate {
@@ -257,13 +257,13 @@ impl ServerConfigurations {
             .unwrap_or(4);
         ServerConfigurations{
             addresses:vec![("0.0.0.0".to_string(),80),],
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(feature = "support_tls")]
             tls_certificate:None,
             core_affinity:false,
             restricted_ips:None,
             #[cfg(feature = "auto_encode_response")]
             responding_encoding_configurations:EncodingConfigurations::default(),
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+            #[cfg(feature = "support_tls")]
             tls_ports:vec![],
             backlog:4096,
             max_request_size:100_000_000,
@@ -339,7 +339,7 @@ impl ServerConfigurations {
     pub fn enable_core_affinity(&mut self){
         self.core_affinity = true;
     }
-    #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+    #[cfg(feature = "support_tls")]
 
     /// # creating [TLSCertificate] from certificate path and private key path
     /// - (optional) also you could provide bundle path

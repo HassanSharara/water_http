@@ -462,8 +462,7 @@ fn create_tokio_uring_listener(address: &str, port: &u16, backlog: u32) -> tokio
             let listen_res = libc::listen(fd, backlog as libc::c_int);
             assert!(listen_res == 0, "io_uring listen failed");
             let std_listener = std::net::TcpListener::from_raw_fd(fd);
-            return tokio_uring::net::TcpListener::from_std(std_listener)
-                .expect("cannot convert std listener to tokio-uring listener");
+            return tokio_uring::net::TcpListener::from_std(std_listener);
         }
     }
     #[cfg(not(unix))]

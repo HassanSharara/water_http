@@ -1014,12 +1014,17 @@ impl  ConnectionStream {
                     debug!("{:?} connection is using http1 protocol",self.address);
                 }
 
+                #[cfg(feature = "use_io_uring")]
+                let http_stream = HttpStream::Async(stream);
+                #[cfg(not(feature = "use_io_uring"))]
+                let http_stream = HttpStream::from_tokio_tcp(stream);
+
                 #[cfg(feature = "thread_shared_struct")]
                 Self::handle_h1_connections(
-                    HttpStream::from_tokio_tcp(stream),&self.address,controller,shared_factory,matcher).await;
+                    http_stream,&self.address,controller,shared_factory,matcher).await;
                 #[cfg(not(feature = "thread_shared_struct"))]
                 Self::handle_h1_connections(
-                    HttpStream::from_tokio_tcp(stream),&self.address,controller,matcher).await;
+                    http_stream,&self.address,controller,matcher).await;
             }
         };
 
@@ -2111,7 +2116,7 @@ impl  ConnectionStream {
 
                               if !request.headers().has_host {
                                   response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, &mut stream).await;
                                   break 'main_loop;
                               }
 
@@ -2121,7 +2126,7 @@ impl  ConnectionStream {
                                       .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
                                   {
                                       response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                      if crate::server::connection::handle_responding(&mut response_buffer, stream).await.is_err() {
+                                      if crate::server::connection::handle_responding(unsafe { response_buffer.unsafe_clone() }, &mut stream).await.is_err() {
                                           break 'main_loop;
                                       }
                                   }
@@ -2135,7 +2140,7 @@ impl  ConnectionStream {
                                   HttpContext::new(
                                       Protocol::from_http1_context(
                                           Http1Context::new(
-                                              stream,
+                                              &mut stream,
                                               unsafe{response_buffer.unsafe_clone()},
                                               &mut each_request_body_reading_buffer,
                                               left_bytes,
@@ -2184,7 +2189,7 @@ impl  ConnectionStream {
 
                                                       _= handle_responding(
                                                           unsafe{response_buffer.unsafe_clone()},
-                                                          stream).await;
+                                                          &mut stream).await;
                                                   }
                                                   break 'main_loop;
                                               }
@@ -2365,7 +2370,7 @@ impl  ConnectionStream {
                               }
                               if reading_buffer.len() > get_server_config().max_request_size.min(64 * 1024) {
                                   response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, &mut stream).await;
                                   break 'main_loop;
                               }
                               continue 'main_loop;
@@ -2378,14 +2383,14 @@ impl  ConnectionStream {
                                   );
                               }
                               response_buffer.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                              crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                              crate::server::connection::flush_and_shutdown_write(&mut response_buffer, &mut stream).await;
                               break 'main_loop
 
                           }
                       }
                   }
                   if !response_buffer.is_empty() {
-                      if  handle_responding(unsafe{response_buffer.unsafe_clone()},stream).await.is_err() {
+                      if  handle_responding(unsafe{response_buffer.unsafe_clone()},&mut stream).await.is_err() {
                           break 'main_loop;
                       }
                   }
@@ -2397,7 +2402,7 @@ impl  ConnectionStream {
           }
 
            if !response_buffer.is_empty() {
-               _= handle_responding(unsafe{response_buffer.unsafe_clone()},stream).await;
+               _= handle_responding(unsafe{response_buffer.unsafe_clone()},&mut stream).await;
            }
 
            PooledWaterBuffer::recycle(each_request_body_reading_buffer.buffer,BufType::Body);
