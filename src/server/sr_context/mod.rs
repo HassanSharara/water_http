@@ -302,10 +302,10 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    pub unsafe fn get_write_buffer(&mut self) -> BytesMut {
+    pub unsafe fn get_write_buffer(&mut self) -> &mut BytesMut {
         match &mut self.protocol {
             Protocol::Http1(h) => {
-                h.response_buffer.unsafe_clone()
+                &mut h.response_buffer
             }
         }
     }
@@ -1305,10 +1305,10 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
     }
     #[cfg(feature = "use_io_uring")]
     #[cfg(feature = "use_only_http1")]
-    pub unsafe fn get_write_buffer(&mut self) -> BytesMut {
+    pub unsafe fn get_write_buffer(&mut self) -> &mut BytesMut {
         match &mut self.protocol {
             Protocol::Http1(h) => {
-                h.response_buffer.unsafe_clone()
+                &mut h.response_buffer
             }
         }
     }
