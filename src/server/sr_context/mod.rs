@@ -897,6 +897,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
+    #[cfg(not(feature = "never_send_date_header"))]
     #[inline(always)]
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
@@ -1892,6 +1893,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         self.context_accessories.initial_interceptor = Some((status, interceptor));
     }
 
+    #[cfg(not(feature = "never_send_date_header"))]
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
             let mut sender = self.sender();

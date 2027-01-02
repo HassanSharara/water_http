@@ -271,7 +271,7 @@ impl ServerConfigurations {
             default_read_buffer_size:READING_BUF_LEN,
             default_write_buffer_size:WRITING_BUF_LEN,
             default_body_buffer_size:EACH_REQUEST_BODY_READING_BUFFER,
-            max_cached_buffers_count:128,
+            max_cached_buffers_count:256,
             #[cfg(feature = "on_accept_connection")]
             on_accept_connection: None,
             max_buffer_size_for_cache_body_buffers: EACH_REQUEST_BODY_READING_BUFFER,

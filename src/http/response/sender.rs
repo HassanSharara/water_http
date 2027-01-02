@@ -539,28 +539,43 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
                 }
             }
         }
-        self.context.response_buffer.extend_from_slice(b"Content-Length: ");
-        #[cfg(feature = "use_io_uring")]
-        {
-            let buf = &mut self.context.response_buffer;
-            len.put_into(buf);
+        let mut itoa_buf = itoa::Buffer::new();
+        let len_bytes = itoa_buf.format(len).as_bytes();
+        let is_head = self.context.request.method_kind() == HttpMethod::Head;
+        let body_len = if is_head { 0 } else { data.len() };
+        let total = 16 + len_bytes.len() + 4 + body_len;
+        let buf = &mut self.context.response_buffer;
+        buf.reserve(total);
+        unsafe {
+            let p = buf.chunk_mut().as_mut_ptr();
+            std::ptr::copy_nonoverlapping(b"Content-Length: ".as_ptr(), p, 16);
+            std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), p.add(16), len_bytes.len());
+            std::ptr::copy_nonoverlapping(b"\r\n\r\n".as_ptr(), p.add(16 + len_bytes.len()), 4);
+            if body_len > 0 {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    p.add(16 + len_bytes.len() + 4),
+                    body_len,
+                );
+            }
         }
-        #[cfg(not(feature = "use_io_uring"))]
-        {
-            len.put_into(self.context.response_buffer);
-        }
-        self.context.response_buffer.extend_from_slice(b"\r\n\r\n");
-        if self.context.request.method_kind() != HttpMethod::Head {
-            self.context.response_buffer.extend_from_slice(data);
-
-        }
+        buf.advance_mut(total);
         Ok(())
     }
 
     #[inline(always)]
     fn set_header<K:Display, V:Display>(&mut self, key: K, value: V) {
         if !self.is_status_written { self.send_status_code(StatusCode::OK);}
-        self.context.response_buffer.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+        struct BufFmt<'b>(&'b mut WaterBuffer<u8>);
+        impl std::fmt::Write for BufFmt<'_> {
+            #[inline(always)]
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+        let mut w = BufFmt(&mut self.context.response_buffer);
+        let _ = std::fmt::Write::write_fmt(&mut w, format_args!("{key}: {value}\r\n"));
     }
 
     #[inline(always)]

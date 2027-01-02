@@ -607,10 +607,18 @@ async fn run_server_with_address<
                 //     tokio::task::yield_now().await;
                 // }
             }
-            Err(_) => {
-                // Back off briefly on errors (e.g. EMFILE) to prevent a 100% CPU hot-loop
-                // tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                tokio::task::yield_now().await;
+            Err(e) => {
+                match e.kind() {
+                    std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::Interrupted => {
+                        tokio::task::yield_now().await;
+                    }
+                    _ => {
+                        // Back off on resource exhaustion (e.g. EMFILE/ENFILE) to prevent a 100% CPU spin
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
             }
         }
     }

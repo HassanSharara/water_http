@@ -185,6 +185,9 @@ H:'static + Send,
                 }
             }
         }
+        if self.dynamic_paths.is_empty() {
+            return None;
+        }
         let segment_count = path.split('/').count();
 
         // 2️⃣ dynamic
@@ -300,6 +303,9 @@ Matcher<H,QS,HS> {
                     return Some((holder, None));
                 }
             }
+        }
+        if self.dynamic_paths.is_empty() {
+            return None;
         }
         let segment_count = path.split('/').count();
 

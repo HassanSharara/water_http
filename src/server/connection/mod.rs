@@ -1467,7 +1467,7 @@ impl  ConnectionStream {
                             None => {
                                 if let Some(wb) = response_buffer_opt.as_mut() {
                                     if !wb.is_empty() {
-                                        if handle_responding(wb, &mut stream).await.is_err() {
+                                        if handle_responding_http_stream(wb, &mut stream).await.is_err() {
                                             break 'main_loop;
                                         }
                                     }
@@ -1515,7 +1515,7 @@ impl  ConnectionStream {
                 if read_size == 0 {
                     if let Some(wb) = response_buffer_opt.as_mut() {
                         if !wb.is_empty() {
-                            _ = handle_responding(wb, &mut stream).await;
+                            _ = handle_responding_http_stream(wb, &mut stream).await;
                         }
                     }
                     break 'main_loop;
@@ -1541,7 +1541,7 @@ impl  ConnectionStream {
                     };
                     loop {
                         if response_buffer.len() >= write_flush_threshold {
-                            if handle_responding(response_buffer, &mut stream).await.is_err() {
+                            if handle_responding_http_stream(response_buffer, &mut stream).await.is_err() {
                                 break 'main_loop;
                             }
                         }
@@ -1600,7 +1600,7 @@ impl  ConnectionStream {
                                         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
                                     {
                                         response_buffer.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                        if handle_responding(response_buffer, &mut stream).await.is_err() {
+                                        if handle_responding_http_stream(response_buffer, &mut stream).await.is_err() {
                                             break 'main_loop;
                                         }
                                     }
@@ -1676,7 +1676,7 @@ impl  ConnectionStream {
                                               {
                                                   if !bytes_contains_ignore_ascii_case(conn_bytes, b"keep-alive") {
                                                       if !response_buffer.is_empty() {
-                                                          _= crate::server::connection::handle_responding(response_buffer, &mut stream).await;
+                                                          _= handle_responding_http_stream(response_buffer, &mut stream).await;
                                                       }
                                                       break 'main_loop;
                                                   }
@@ -1879,7 +1879,7 @@ impl  ConnectionStream {
                     }
 
                     if   !response_buffer.is_empty() {
-                        if  handle_responding(response_buffer,&mut stream).await.is_err() {
+                        if  handle_responding_http_stream(response_buffer,&mut stream).await.is_err() {
                             break 'main_loop;
                         }
                     }
@@ -2330,6 +2330,42 @@ pub (crate) async fn handle_responding<'e,
     Ok(())
 }
 
+#[cfg(not(feature = "use_io_uring"))]
+#[inline(always)]
+pub(crate) async fn handle_responding_http_stream<'e>(
+    response_buf: &mut BytesMut,
+    stream: &mut HttpStream,
+) -> Result<(), &'e str> {
+    #[allow(irrefutable_let_patterns)]
+    if let HttpStream::Async(s) = stream {
+        let mut written = 0usize;
+        let total = response_buf.len();
+        while written < total {
+            match s.try_write(&response_buf[written..]) {
+                Ok(0) => return Err("can not write data to given buffer"),
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if s.write_all(&response_buf[written..]).await.is_err() {
+                        return Err("can not write data to given buffer");
+                    }
+                    break;
+                }
+                Err(_) => return Err("can not write data to given buffer"),
+            }
+        }
+        response_buf.clear();
+        let conf = crate::server::get_server_config();
+        shrink_if_bloated(
+            response_buf,
+            conf.max_buffer_size_for_cache_writing_buffers
+                .max(conf.default_write_buffer_size),
+            conf.default_write_buffer_size,
+        );
+        return Ok(());
+    }
+    handle_responding(response_buf, stream).await
+}
+
 #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
 struct HotConnGuard {
     reqs: u32,
@@ -2587,7 +2623,7 @@ impl BodyReadingBuffer {
 #[cfg(not(feature = "use_io_uring"))]
 async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut HttpStream) {
     if !response_buffer.is_empty() {
-        let _ = handle_responding(response_buffer, stream).await;
+        let _ = handle_responding_http_stream(response_buffer, stream).await;
     }
     match stream {
         #[cfg(feature = "support_tls")]
