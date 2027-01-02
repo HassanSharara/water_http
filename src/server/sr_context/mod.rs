@@ -900,13 +900,11 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     #[inline(always)]
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
-        #[cfg(not(feature = "never_send_date_header"))]
-        {
             let mut sender = self.sender();
             sender.send_status_code(HttpStatusCode::OK);
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
             sender.set_header_ef("Date", date);
-        }
+
     }
     #[inline(always)]
     /// for sending [`&str`] values to the client
@@ -1896,12 +1894,9 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
     /// for setting Date header in http response with the current timestamp efficiently
     pub fn set_date_header(&mut self) {
-        #[cfg(not(feature = "never_send_date_header"))]
-        {
             let mut sender = self.sender();
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
             sender.set_header_ef("Date", date);
-        }
     }
 
     // pub(crate)  fn h1_response_buffer(&mut self,)->Result<&mut BytesMut,()>{
