@@ -378,12 +378,8 @@ impl <'a:'request,'request
             }
         }
         #[cfg(feature = "accept_transfer_chunked")]
-
-        if let Some(transfer_encoding) = self.request.headers()
-            .get_as_str("Transfer-Encoding") {
-            if transfer_encoding.to_lowercase() == "chunked" {
-                return self.get_body_as_chunked_transferred().await
-            }
+        if self.request.headers().chunked {
+            return self.get_body_as_chunked_transferred().await
         }
 
         if let Some(_) = self.request.headers().get("content-type") {

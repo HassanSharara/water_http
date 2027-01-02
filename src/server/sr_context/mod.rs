@@ -55,7 +55,7 @@ use water_http_utils::request::HttpMethod;
 use crate::server::encoding::{ContentDecoder};
 pub use crate::server::sr_context::context_accessories::{ContextAccessories, HeaderInterceptorApplyFor};
 use crate::server::sr_context::context_accessories::{BodyBudget, HeaderInterceptorFunction};
-#[cfg(feature = "accept_transfer_chunked")]
+#[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
 use crate::util::contains_ignore_ascii_case;
 
 pub(crate) enum Protocol<'a, const HEADERS_COUNT: usize
@@ -333,11 +333,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
         let max_body = get_server_config().max_request_size;
         #[cfg(feature = "accept_transfer_chunked")]
         {
-            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
-            {
-                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
-                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
-                }
+            if self.is_transfer_chunked() {
                 let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
@@ -421,6 +417,24 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
     }
 
 
+    pub fn is_transfer_chunked(&self)->bool{
+        match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => {
+                h2.request_batch
+                    .0
+                    .headers()
+                    .get("Transfer-Encoding")
+                    .and_then(|c| c.to_str().ok())
+                    .map(|c| contains_ignore_ascii_case(c, "chunked"))
+                    .unwrap_or(false)
+            }
+            Protocol::Http1(h) => {
+                h.request.headers().chunked
+            }
+        }
+    }
+
     /// Returns the full request body, reading any missing part from the connection.
     ///
     /// The body is buffered in memory, so later calls return it without
@@ -443,11 +457,7 @@ HttpContext<'a, H, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
         #[cfg(feature = "accept_transfer_chunked")]
         {
-            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
-            {
-                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
-                    return bad();
-                }
+            if self.is_transfer_chunked() {
                 let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
@@ -1324,11 +1334,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         let max_body = get_server_config().max_request_size;
         #[cfg(feature = "accept_transfer_chunked")]
         {
-            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
-            {
-                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
-                    return Err(WaterErrors::Http(HttpStatusCode::BAD_REQUEST));
-                }
+            if self.is_transfer_chunked() {
                 let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);
@@ -1410,7 +1416,23 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
         }
         return Err(WaterErrors::Server(ServerError::HANDLING_INCOMING_BODY_ERROR));
     }
-
+    pub fn is_transfer_chunked(&self)->bool{
+        match &self.protocol {
+            #[cfg(not(any(feature = "use_only_http1", feature = "use_io_uring")))]
+            Protocol::Http2(h2) => {
+                h2.request_batch
+                    .0
+                    .headers()
+                    .get("Transfer-Encoding")
+                    .and_then(|c| c.to_str().ok())
+                    .map(|c| contains_ignore_ascii_case(c, "chunked"))
+                    .unwrap_or(false)
+            }
+            Protocol::Http1(h) => {
+                h.request.headers().chunked
+            }
+        }
+    }
 
     /// Returns the full request body, reading any missing part from the connection.
     ///
@@ -1434,11 +1456,7 @@ HttpContext<'a, H, SHARED, HEADERS_COUNT, PATH_QUERY_COUNT> {
 
         #[cfg(feature = "accept_transfer_chunked")]
         {
-            if let Some(encoding) = self.get_from_headers("Transfer-Encoding")
-            {
-                if !contains_ignore_ascii_case(encoding.as_ref(), "chunked") {
-                    return bad();
-                }
+            if self.is_transfer_chunked() {
                 let mut local_budget = BodyBudget::new();
                 let mut getter = self.getter();
                 let mut full_bytes = Vec::with_capacity(128);

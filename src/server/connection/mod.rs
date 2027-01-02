@@ -1686,16 +1686,14 @@ impl  ConnectionStream {
                                         match content_length {
                                             None => {
                                                 #[cfg(feature = "accept_transfer_chunked")]
-                                                if let Some(h) = context.get_from_headers_as_bytes("Transfer-Encoding"){
-                                                    if bytes_contains_ignore_ascii_case(h, b"chunked") {
-                                                        #[cfg(feature = "debugging")]
-                                                        {
-                                                            debug!("request completed by chunked");
-                                                        }
-                                                        reading_buffer.clear();
-                                                        each_request_body_reading_buffer.clear();
-                                                        continue;
+                                                if context.is_transfer_chunked() {
+                                                    #[cfg(feature = "debugging")]
+                                                    {
+                                                        debug!("request completed by chunked");
                                                     }
+                                                    reading_buffer.clear();
+                                                    each_request_body_reading_buffer.clear();
+                                                    continue;
                                                 }
 
                                                 reading_buffer.advance(total_request_size);
@@ -2073,21 +2071,15 @@ impl  ConnectionStream {
                                               }
                                               #[cfg(feature = "accept_transfer_chunked")]
                                               {
-                                                  if let Some(h) = context.get_from_headers("Transfer-Encoding"){
-
-
-                                                      if h.contains("chunked") {
-                                                          drop(h);
-                                                          #[cfg(feature = "debugging")]
-                                                          {
-                                                              debug!("request completed by chunked");
-                                                          }
-                                                          reading_buffer.clear();
-                                                          each_request_body_reading_buffer.clear();
-                                                          continue;
+                                                  if context.is_transfer_chunked() {
+                                                      #[cfg(feature = "debugging")]
+                                                      {
+                                                          debug!("request completed by chunked");
                                                       }
+                                                      reading_buffer.clear();
+                                                      each_request_body_reading_buffer.clear();
+                                                      continue;
                                                   }
-
                                               }
                                               reading_buffer.advance(total_request_size);
                                               continue
