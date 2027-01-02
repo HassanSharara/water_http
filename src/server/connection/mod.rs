@@ -315,15 +315,9 @@ impl  ConnectionStream {
                     let mut offload_now = false;
 
                 let read_size: usize = match &mut stream {
-                    // Plaintext with nothing buffered: hold no buffers while idle.
+                    // Plaintext with nothing buffered. Both buffers stay with the
+                    // connection: faster, at the cost of memory while idle.
                     HttpStream::Async(s) if reading_buffer_opt.as_ref().is_none_or(|b| b.is_empty()) => {
-                        if let Some(wb) = response_buffer_opt.take() {
-                            PooledWaterBuffer::recycle(wb, BufType::Write);
-                        }
-                        if let Some(rb) = reading_buffer_opt.take() {
-                            PooledWaterBuffer::recycle(rb, BufType::Read);
-                        }
-
                         #[cfg(all(feature = "distribute_over_local", not(feature = "use_tokio_send")))]
                             let may_offload = hot_guard.should_offload();
                         #[cfg(not(all(feature = "distribute_over_local", not(feature = "use_tokio_send"))))]
@@ -333,8 +327,10 @@ impl  ConnectionStream {
                         // for the next event without an extra recv.
                         let result = std::future::poll_fn(|cx| {
                             use std::{pin::Pin, task::Poll};
-                            let mut rb = PooledWaterBuffer::new(BufType::Read).take_inner();
-                            rb.reset();
+                            let mut rb = reading_buffer_opt
+                                .take()
+                                .unwrap_or_else(|| PooledWaterBuffer::new(BufType::Read).take_inner());
+                            reserve_buf(&mut rb);
                             let (poll, n) = {
                                 let mut dst = tokio::io::ReadBuf::new(rb.chunk_mut());
                                 let poll = AsyncRead::poll_read(Pin::new(&mut *s), cx, &mut dst);
@@ -347,7 +343,7 @@ impl  ConnectionStream {
                                     Poll::Ready(Err(e))
                                 }
                                 Poll::Pending => {
-                                    PooledWaterBuffer::recycle(rb, BufType::Read);
+                                    reading_buffer_opt = Some(rb);
                                     if may_offload { Poll::Ready(Ok(None)) } else { Poll::Pending }
                                 }
                             }
