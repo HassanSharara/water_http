@@ -1469,7 +1469,7 @@ impl  ConnectionStream {
                                 };
                                 let dst = rb.chunk_mut();
                                 let cap = dst.len();
-                                match guard.get_inner_mut().read(dst) {
+                                match guard.get_inner().read(dst) {
                                     Ok(0) => {
                                         reading_buffer_opt = Some(rb);
                                         break 0;

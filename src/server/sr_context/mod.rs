@@ -2292,10 +2292,11 @@ impl AsyncRead for PlainTcpStream {
                 Poll::Pending => return Poll::Pending,
             };
             let dst = buf.initialize_unfilled();
+            let dst_len = dst.len();
             match guard.get_inner_mut().read(dst) {
                 Ok(n) => {
                     buf.advance(n);
-                    if n > 0 && n < dst.len() {
+                    if n > 0 && n < dst_len {
                         guard.clear_ready();
                     }
                     return Poll::Ready(Ok(()));

@@ -468,7 +468,7 @@ async fn read_chunk_owned(file: &Arc<std::fs::File>, left: usize, offset: u64) -
 
 /// Inline Linux `sendfile(2)` helpers (previously referenced a missing `super::sendfile` module).
 #[cfg(all(target_os = "linux", not(feature = "use_io_uring"), not(feature = "use_tokio_send")))]
-type PlainTcpRef<'a> = &'a crate::server::sr_context::PlainTcpStream;
+type PlainTcpRef<'a> = &'a crate::server::PlainTcpStream;
 #[cfg(all(target_os = "linux", not(feature = "use_io_uring"), feature = "use_tokio_send"))]
 type PlainTcpRef<'a> = &'a tokio::net::TcpStream;
 
