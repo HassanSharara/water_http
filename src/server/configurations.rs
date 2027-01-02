@@ -259,7 +259,7 @@ impl ServerConfigurations {
             responding_encoding_configurations:EncodingConfigurations::default(),
             #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
             tls_ports:vec![],
-            backlog:1028,
+            backlog:4096,
             max_request_size:100_000_000,
             max_body_size:1024 * 10,
             listeners_count:1,
@@ -271,7 +271,7 @@ impl ServerConfigurations {
             default_read_buffer_size:READING_BUF_LEN,
             default_write_buffer_size:WRITING_BUF_LEN,
             default_body_buffer_size:EACH_REQUEST_BODY_READING_BUFFER,
-            max_cached_buffers_count:2,
+            max_cached_buffers_count:128,
             #[cfg(feature = "on_accept_connection")]
             on_accept_connection: None,
             max_buffer_size_for_cache_body_buffers: EACH_REQUEST_BODY_READING_BUFFER,

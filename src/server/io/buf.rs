@@ -25,6 +25,7 @@ pub enum PooledBufferType {
 
 impl PooledBufferType {
     /// Helper to get the correct thread-local storage for a type
+    #[inline(always)]
     fn with_cache<F, R>(self, f: F) -> R
         where F: FnOnce(&RefCell<Vec<WaterBuffer>>) -> R
     {
@@ -43,6 +44,7 @@ pub struct PooledWaterBuffer {
 
 impl PooledWaterBuffer {
     /// Acquires a buffer using global config defaults
+    #[inline(always)]
     pub fn new(ty: PooledBufferType) -> Self {
         let conf  = crate::server::get_server_config();
         let s = match ty {
@@ -54,6 +56,7 @@ impl PooledWaterBuffer {
     }
 
     /// Creating new buffer with specific capacity
+    #[inline(always)]
     pub fn with_capacity(cap: usize, ty: PooledBufferType) -> Self {
         let buf = ty.with_cache(|cache| {
             let mut cache = cache.borrow_mut();
@@ -75,6 +78,7 @@ impl PooledWaterBuffer {
         Self { inner: Some(buf), ty }
     }
 
+    #[inline(always)]
     pub fn take_inner(&mut self) -> WaterBuffer {
         self.inner.take().expect("Buffer already taken or dropped")
     }
@@ -90,6 +94,7 @@ impl PooledWaterBuffer {
     }
 
 
+    #[inline(always)]
     pub fn recycle(buf: WaterBuffer, ty: PooledBufferType) {
         let conf = crate::server::get_server_config();
 

@@ -1534,8 +1534,13 @@ impl  ConnectionStream {
 
 
 
+                    let write_flush_threshold = {
+                        let conf = get_server_config();
+                        conf.max_buffer_size_for_cache_writing_buffers
+                            .max(conf.default_write_buffer_size)
+                    };
                     loop {
-                        if response_buffer.len() >= 16 * 1024 {
+                        if response_buffer.len() >= write_flush_threshold {
                             if handle_responding(response_buffer, &mut stream).await.is_err() {
                                 break 'main_loop;
                             }
@@ -1851,7 +1856,7 @@ impl  ConnectionStream {
                                 {
                                     tracing::info!("incoming request is not enough: now we need to read more ");
                                 }
-                                if reading_buffer.len() > 64 * 1024 {
+                                if reading_buffer.len() > get_server_config().max_request_size.min(64 * 1024) {
                                     response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                                     flush_and_shutdown_write(response_buffer, &mut stream).await;
                                     break 'main_loop;
@@ -2318,7 +2323,8 @@ pub (crate) async fn handle_responding<'e,
     let conf = crate::server::get_server_config();
     shrink_if_bloated(
         response_buf,
-        conf.max_buffer_size_for_cache_writing_buffers.max(64 * 1024),
+        conf.max_buffer_size_for_cache_writing_buffers
+            .max(conf.default_write_buffer_size),
         conf.default_write_buffer_size,
     );
     Ok(())
@@ -2414,7 +2420,8 @@ pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
             let conf = crate::server::get_server_config();
             shrink_if_bloated(
                 buffer,
-                conf.max_buffer_size_for_cache_reading_buffers.max(64 * 1024),
+                conf.max_buffer_size_for_cache_reading_buffers
+                    .max(conf.default_read_buffer_size),
                 conf.default_read_buffer_size,
             );
         }

@@ -1,4 +1,4 @@
-use std::fmt::{Display};
+use std::fmt::{Display, Write as FmtWrite};
 // use bytes::{BytesMut};
 use  water_buffer::WaterBuffer as BM; type BytesMut = BM<u8>;
 use crate::http::status_code::HttpStatusCode as StatusCode;
@@ -31,10 +31,12 @@ pub struct HttpResponseBufferWriter<'a> {
      /// for creating ok response with 200 status code
      #[inline]
      pub fn with_version_and_status(buffer:&'a mut BytesMut,status:StatusCode)->HttpResponseBufferWriter<'a>{
-         buffer.extend_from_slice(format!("HTTP/1.1 {} {}\r\n",
-          status.status,
-          status.label
-         ).as_bytes());
+         buffer.extend_from_slice(b"HTTP/1.1 ");
+         let mut itoa_buf = itoa::Buffer::new();
+         buffer.extend_from_slice(itoa_buf.format(status.status.get()).as_bytes());
+         buffer.extend_from_slice(b" ");
+         buffer.extend_from_slice(status.label.as_bytes());
+         buffer.extend_from_slice(b"\r\n");
          HttpResponseBufferWriter {
              write_able_buffer:buffer
          }
@@ -43,17 +45,26 @@ pub struct HttpResponseBufferWriter<'a> {
      /// for setting header key and value pair to response
      #[inline]
      pub fn set_header_pair(&mut self,key:impl Display,value:impl Display){
-         self.write_able_buffer.extend_from_slice(
-             format!("{key}: {value}\r\n")
-                 .as_bytes()
-         );
+         struct BufFmt<'b>(&'b mut BytesMut);
+         impl FmtWrite for BufFmt<'_> {
+             #[inline(always)]
+             fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                 self.0.extend_from_slice(s.as_bytes());
+                 Ok(())
+             }
+         }
+         let mut w = BufFmt(self.write_able_buffer);
+         let _ = write!(w, "{key}: {value}\r\n");
      }
      
      /// setting data to the response
      #[inline]
      pub fn send_data_with_content_length(&mut self,data:ResponseData<'a>){
          let data = data.as_bytes();
-         self.write_able_buffer.extend_from_slice(format!("Content-Length: {}\r\n\r\n",data.len()).as_bytes());
+         self.write_able_buffer.extend_from_slice(b"Content-Length: ");
+         let mut itoa_buf = itoa::Buffer::new();
+         self.write_able_buffer.extend_from_slice(itoa_buf.format(data.len()).as_bytes());
+         self.write_able_buffer.extend_from_slice(b"\r\n\r\n");
          self.write_able_buffer.extend_from_slice(data);
      }
 
