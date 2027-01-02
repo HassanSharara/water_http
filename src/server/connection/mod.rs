@@ -792,6 +792,8 @@ use crate::util::contains_ignore_ascii_case;
 pub enum WaterStream {
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
     TLS(Box<TlsStream<TcpStream>>),
+    #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+    TLS(Box<crate::server::tls::UringTlsStream>),
 
     #[cfg(feature = "use_io_uring")]
     TOStream(tokio_uring::net::TcpStream),
@@ -844,6 +846,24 @@ impl  ConnectionStream {
 
 
         match  self.io {
+            #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+            WaterStream::TLS(stream) => {
+                #[cfg(feature = "thread_shared_struct")]
+                Self::handle_h1_connections(
+                    HttpStream::AsyncSecure(stream),
+                    &self.address,
+                    controller,
+                    shared_factory,
+                    matcher,
+                ).await;
+                #[cfg(not(feature = "thread_shared_struct"))]
+                Self::handle_h1_connections(
+                    HttpStream::AsyncSecure(stream),
+                    &self.address,
+                    controller,
+                    matcher,
+                ).await;
+            }
             #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
             WaterStream::TLS( stream) => {
                 #[cfg(feature = "debugging")]
@@ -2021,10 +2041,9 @@ impl  ConnectionStream {
 
               if let Ok(read_size)
                   = match stream {
-                  #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+                  #[cfg(feature = "support_tls")]
                   HttpStream::AsyncSecure(s) => {
-
-                      let (r,b) = s.read(unsafe{reading_buffer.unsafe_clone()}).await;
+                      let (r,_) = s.read(unsafe{reading_buffer.unsafe_clone()}).await;
                       r
                   }
                   HttpStream::Async(s) => {
@@ -2078,7 +2097,12 @@ impl  ConnectionStream {
                                   if *cl +  total_request_size >  config {
                                       let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                                       let _ = match stream {
-                                          HttpStream::Async(io_stream) => io_stream.write_all(response.as_slice()).await,
+                                          #[cfg(feature = "support_tls")]
+                                          HttpStream::AsyncSecure(s) => s.write_all_slice(response.as_slice()).await,
+                                          HttpStream::Async(io_stream) => {
+                                              let (res, _) = io_stream.write_all(response.as_slice()).await;
+                                              res
+                                          }
                                       };
                                       break 'main_loop;
                                   }
@@ -2302,7 +2326,7 @@ impl  ConnectionStream {
                                               while rem > 0 {
 
                                                   let r = match stream {
-                                                      #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+                                                      #[cfg(feature = "support_tls")]
                                                       HttpStream::AsyncSecure(s) => {
                                                           let (r,_) = s.read(unsafe{reading_buffer.unsafe_clone()}).await ;
                                                           r
@@ -2338,6 +2362,11 @@ impl  ConnectionStream {
                               #[cfg(feature = "debugging")]
                               {
                                   tracing::info!("incoming request is not enough: now we need to read more ");
+                              }
+                              if reading_buffer.len() > get_server_config().max_request_size.min(64 * 1024) {
+                                  response_buffer.extend_from_slice(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                  crate::server::connection::flush_and_shutdown_write(&mut response_buffer, stream).await;
+                                  break 'main_loop;
                               }
                               continue 'main_loop;
                           }
@@ -2395,16 +2424,18 @@ pub (crate) async fn handle_responding<'e>
         );
     }
     match stream {
-        #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
+        #[cfg(feature = "support_tls")]
         HttpStream::AsyncSecure(h) => {
-            todo!()
+            let (r, mut b) = h.write_all(response_buf).await;
+            if r.is_err() { return Err("can not write data to given buffer") }
+            b.clear();
+            return Ok(b);
         }
         HttpStream::Async(h) => {
-
-           let (r,mut b) =  h.write_all(response_buf).await;
-            if r.is_err() { return Err("can not write data to given buffer")}
-             b.clear();
-            return  Ok(b);
+            let (r, mut b) = h.write_all(response_buf).await;
+            if r.is_err() { return Err("can not write data to given buffer") }
+            b.clear();
+            return Ok(b);
         }
     };
 
@@ -2547,13 +2578,11 @@ fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> boo
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-#[cfg(not(feature = "use_io_uring"))]
 #[cold]
 fn do_shrink(buf: &mut BytesMut, default_cap: usize) {
     *buf = BytesMut::with_capacity(default_cap);
 }
 
-#[cfg(not(feature = "use_io_uring"))]
 #[inline(always)]
 fn shrink_if_bloated(buf: &mut BytesMut, max_cap: usize, default_cap: usize) {
     if buf.cap() > max_cap {
@@ -2566,15 +2595,12 @@ fn shrink_if_bloated(buf: &mut BytesMut, max_cap: usize, default_cap: usize) {
 pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
     if buffer.is_empty() {
         buffer.reset();
-        #[cfg(not(feature = "use_io_uring"))]
-        {
-            let conf = crate::server::get_server_config();
-            shrink_if_bloated(
-                buffer,
-                conf.shrink_reading_buffer_threshold,
-                conf.default_read_buffer_size,
-            );
-        }
+        let conf = crate::server::get_server_config();
+        shrink_if_bloated(
+            buffer,
+            conf.shrink_reading_buffer_threshold,
+            conf.default_read_buffer_size,
+        );
         return
     }
 
@@ -2684,8 +2710,10 @@ impl BodyReadingBuffer {
 
     {
         let res = match  stream {
-            #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
-            HttpStream::AsyncSecure(h) => {                h.read(&mut self.buffer)
+            #[cfg(feature = "support_tls")]
+            HttpStream::AsyncSecure(h) => {
+                let (r, _) = h.read(unsafe { self.buffer.unsafe_clone() }).await;
+                r
             }
             HttpStream::Async(h) => {
                 let (r,_) = h.read(unsafe{self.buffer.unsafe_clone()}).await;
@@ -2701,6 +2729,26 @@ impl BodyReadingBuffer {
             return Ok(s)
         }
         return Err(());
+    }
+
+    #[cfg(feature = "use_io_uring")]
+    #[inline(always)]
+    pub(crate) async fn read_len(&mut self, stream: &mut HttpStream, _t: u64) -> std::io::Result<usize> {
+        let res = match stream {
+            #[cfg(feature = "support_tls")]
+            HttpStream::AsyncSecure(h) => {
+                let (r, _) = h.read(unsafe { self.buffer.unsafe_clone() }).await;
+                r
+            }
+            HttpStream::Async(h) => {
+                let (r, _) = h.read(unsafe { self.buffer.unsafe_clone() }).await;
+                r
+            }
+        };
+        if let Ok(s) = res {
+            self.bytes_red_by_buffer += s;
+        }
+        res
     }
 
     #[cfg(not(feature = "use_io_uring"))]
@@ -2739,6 +2787,23 @@ impl BodyReadingBuffer {
 
 }
 
+
+#[cfg(feature = "use_io_uring")]
+async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut HttpStream) {
+    if !response_buffer.is_empty() {
+        let _ = handle_responding(unsafe { response_buffer.unsafe_clone() }, stream).await;
+        response_buffer.clear();
+    }
+    match stream {
+        #[cfg(feature = "support_tls")]
+        HttpStream::AsyncSecure(s) => {
+            s.shutdown().await;
+        }
+        HttpStream::Async(s) => {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
 
 #[cfg(not(feature = "use_io_uring"))]
 async fn flush_and_shutdown_write(response_buffer: &mut BytesMut, stream: &mut HttpStream) {

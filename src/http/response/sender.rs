@@ -443,9 +443,9 @@ Http1Sender<'a,'context,HEADERS_COUNT,QUERY_COUNT> {
         #[cfg(feature = "use_io_uring")]
         {
             match self.context.stream {
-                #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
-                HttpStream::AsyncSecure(_) => {
-                    todo!()
+                #[cfg(feature = "support_tls")]
+                HttpStream::AsyncSecure(s) => {
+                    return s.write_all_slice(bytes).await.map_err(|_| ());
                 }
                 HttpStream::Async(s) => {
                     let bs = water_buffer::helper::BytesSliceWrapper::new(bytes);

@@ -2346,12 +2346,16 @@ impl AsyncWrite for PlainTcpStream {
 }
 
 pub(crate) enum HttpStream {
-    #[cfg(all(all(feature = "support_tls", not(feature = "use_io_uring"))))]
+    #[cfg(all(feature = "support_tls", not(feature = "use_io_uring")))]
     AsyncSecure(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+    AsyncSecure(Box<crate::server::tls::UringTlsStream>),
     #[cfg(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring")))]
     Async(PlainTcpStream),
-    #[cfg(not(all(unix, not(feature = "use_tokio_send"), not(feature = "use_io_uring"))))]
+    #[cfg(all(not(feature = "use_io_uring"), not(all(unix, not(feature = "use_tokio_send")))))]
     Async(TcpStream),
+    #[cfg(feature = "use_io_uring")]
+    Async(tokio_uring::net::TcpStream),
 }
 
 impl HttpStream {

@@ -34,8 +34,8 @@ use std::net::{ ToSocketAddrs};
 // #[cfg(feature = "debugging")]
 // use std::ops::Deref;
 
-#[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
-use std::sync::{Arc};
+#[cfg(feature = "support_tls")]
+use std::sync::Arc;
 #[cfg(all(not(feature = "use_tokio_send"),not(feature = "use_io_uring")))]
 use tokio::task::LocalSet;
 #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
@@ -386,44 +386,92 @@ pub  fn run_server<
 
 
 #[cfg(feature = "use_io_uring")]
-fn create_tokio_uring_listener(address: &str, port: &u16, _backlog: u32) -> tokio_uring::net::TcpListener {
-    let ad = format!("{address}:{port}");
-    let listener = tokio_uring::net::TcpListener::bind(ad.parse().unwrap());
-    listener.unwrap()
-    // use tokio_uring::net::TcpListener;
-    // use std::net::TcpListener as StdListener;
-    // // Resolve address
-    // let address_string = format!("{}:{}", address, port);
-    // let socket_address: SocketAddr = address_string
-    //     .to_socket_addrs()
-    //     .unwrap()
-    //     .next()
-    //     .expect("error while parsing address");
-    //
-    // // Create std listener
-    // let std_listener = match socket_address {
-    //     SocketAddr::V4(_) => StdListener::bind(socket_address).expect("bind failed"),
-    //     SocketAddr::V6(_) => StdListener::bind(socket_address).expect("bind failed"),
-    // };
-    //
-    // // Configure options
-    // std_listener
-    //     .set_nonblocking(true)
-    //     .expect("cannot set non-blocking");
-    //
-    // std_listener
-    //     .set_reuse_address(true)
-    //     .expect("cannot set reuse address");
-    // #[cfg(target_os = "linux")]
-    // std_listener
-    //     .set_reuse_port(true)
-    //     .expect("cannot set reuse port");
-    //
-    // // backlog is handled by bind+listen in std_listener
-    // // On Rust 1.70+ TcpListener::bind already handles backlog internally
-    //
-    // // Convert to tokio-uring listener
-    // TcpListener::from_std(std_listener).expect("cannot convert to tokio-uring listener")
+fn create_tokio_uring_listener(address: &str, port: &u16, backlog: u32) -> tokio_uring::net::TcpListener {
+    use std::net::ToSocketAddrs;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        let addr_str = format!("{address}:{port}");
+        let socket_addr = addr_str
+            .to_socket_addrs()
+            .unwrap()
+            .next()
+            .expect("Invalid address");
+        let (domain, addr_ptr, addr_len) = match &socket_addr {
+            std::net::SocketAddr::V4(v4) => {
+                let raw = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                (
+                    libc::AF_INET,
+                    Box::into_raw(Box::new(raw)) as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+            std::net::SocketAddr::V6(v6) => {
+                let raw = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                (
+                    libc::AF_INET6,
+                    Box::into_raw(Box::new(raw)) as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        };
+        unsafe {
+            let fd = libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            assert!(fd >= 0, "Failed to create io_uring listener socket");
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let bind_res = libc::bind(fd, addr_ptr, addr_len);
+            if domain == libc::AF_INET {
+                drop(Box::from_raw(addr_ptr as *mut libc::sockaddr_in));
+            } else {
+                drop(Box::from_raw(addr_ptr as *mut libc::sockaddr_in6));
+            }
+            assert!(bind_res == 0, "io_uring bind failed");
+            let listen_res = libc::listen(fd, backlog as libc::c_int);
+            assert!(listen_res == 0, "io_uring listen failed");
+            let std_listener = std::net::TcpListener::from_raw_fd(fd);
+            return tokio_uring::net::TcpListener::from_std(std_listener)
+                .expect("cannot convert std listener to tokio-uring listener");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = backlog;
+        let ad = format!("{address}:{port}");
+        tokio_uring::net::TcpListener::bind(ad.parse().unwrap()).unwrap()
+    }
 }
 
 #[inline(always)]
@@ -509,6 +557,17 @@ async fn run_server_with_address<
         });
     }
 
+    #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+    let (tls_config, is_secure) = {
+        let mut tls_cfg = None;
+        if let Some(cfg) = server_config.tls_certificate.as_ref() {
+            if let Ok(gen) = tls::generate_tls_configurations(cfg) {
+                tls_cfg = Some(Arc::new(gen));
+            }
+        }
+        (tls_cfg, server_config.tls_ports.is_empty() || server_config.tls_ports.contains(port))
+    };
+
     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
     let (tls_acceptor, is_secure) = {
         let mut acceptor = None;
@@ -546,12 +605,47 @@ async fn run_server_with_address<
                 let matcher = matcher.clone();
                 #[cfg(feature = "thread_shared_struct")]
                  let shared_struct = shared_struct.clone();
+                #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+                let tls_config = tls_config.clone();
                 #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
                  let tls_acceptor = tls_acceptor.clone();
                 #[cfg(feature = "debugging")]
                     let connections_count = connections_count.clone();
 
                 let handler_future = async move {
+                    #[cfg(all(feature = "use_io_uring", unix))]
+                    if server_config.nodelay {
+                        use std::os::unix::io::AsRawFd;
+                        let one: libc::c_int = 1;
+                        unsafe {
+                            libc::setsockopt(
+                                stream.as_raw_fd(),
+                                libc::IPPROTO_TCP,
+                                libc::TCP_NODELAY,
+                                (&one as *const libc::c_int).cast(),
+                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                            );
+                        }
+                    }
+
+                    #[cfg(all(feature = "support_tls", feature = "use_io_uring"))]
+                    if is_secure {
+                        if let Some(cfg) = tls_config {
+                            if let Ok(tls_stream) = tls::UringTlsStream::accept(stream, cfg).await {
+                                let connection = ConnectionStream::new(
+                                    WaterStream::TLS(Box::new(tls_stream)),
+                                    socket_addr,
+                                );
+                                #[cfg(feature = "thread_shared_struct")]
+                                serve_connection(connection, controller, shared_struct, matcher).await;
+                                #[cfg(not(feature = "thread_shared_struct"))]
+                                serve_connection(connection, controller, matcher).await;
+                            }
+                        }
+                        #[cfg(feature = "debugging")]
+                        connections_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
 
                     #[cfg(all(feature = "support_tls",not(feature="use_io_uring")))]
                     if is_secure {
