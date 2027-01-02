@@ -2324,8 +2324,7 @@ pub (crate) async fn handle_responding<'e,
     let conf = crate::server::get_server_config();
     shrink_if_bloated(
         response_buf,
-        conf.max_buffer_size_for_cache_writing_buffers
-            .max(conf.default_write_buffer_size),
+        conf.shrink_writing_buffer_threshold,
         conf.default_write_buffer_size,
     );
     Ok(())
@@ -2358,8 +2357,7 @@ pub(crate) async fn handle_responding_http_stream<'e>(
         let conf = crate::server::get_server_config();
         shrink_if_bloated(
             response_buf,
-            conf.max_buffer_size_for_cache_writing_buffers
-                .max(conf.default_write_buffer_size),
+            conf.shrink_writing_buffer_threshold,
             conf.default_write_buffer_size,
         );
         return Ok(());
@@ -2440,10 +2438,17 @@ fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> boo
 }
 
 #[cfg(not(feature = "use_io_uring"))]
+#[inline]
+#[cold]
+fn do_shrink(buf: &mut BytesMut, default_cap: usize) {
+    *buf = BytesMut::with_capacity(default_cap);
+}
+
+#[cfg(not(feature = "use_io_uring"))]
 #[inline(always)]
 fn shrink_if_bloated(buf: &mut BytesMut, max_cap: usize, default_cap: usize) {
     if buf.cap() > max_cap {
-        *buf = BytesMut::with_capacity(default_cap);
+        do_shrink(buf, default_cap);
     }
 }
 
@@ -2457,8 +2462,7 @@ pub (crate) fn reserve_buf(buffer: &mut BytesMut) {
             let conf = crate::server::get_server_config();
             shrink_if_bloated(
                 buffer,
-                conf.max_buffer_size_for_cache_reading_buffers
-                    .max(conf.default_read_buffer_size),
+                conf.shrink_reading_buffer_threshold,
                 conf.default_read_buffer_size,
             );
         }
@@ -2538,6 +2542,12 @@ impl BodyReadingBuffer {
         if let Some(mut buf) = self.buffer.take() {
             use crate::server::io::buf::{PooledBufferType as BufType, PooledWaterBuffer};
             buf.clear();
+            let conf = get_server_config();
+            shrink_if_bloated(
+                &mut buf,
+                conf.shrink_body_buffer_threshold,
+                conf.default_body_buffer_size,
+            );
             PooledWaterBuffer::recycle(buf, BufType::Body);
         }
         self.extended_bytes = 0;

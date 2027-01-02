@@ -191,6 +191,12 @@ pub struct ServerConfigurations {
     pub max_buffer_size_for_cache_reading_buffers:usize,
     pub max_buffer_size_for_cache_writing_buffers:usize,
     pub max_buffer_size_for_cache_body_buffers:usize,
+    /// Capacity threshold above which a reading buffer is shrunk back to `default_read_buffer_size`.
+    pub shrink_reading_buffer_threshold:usize,
+    /// Capacity threshold above which a writing buffer is shrunk back to `default_write_buffer_size`.
+    pub shrink_writing_buffer_threshold:usize,
+    /// Capacity threshold above which a body buffer is shrunk back to `default_body_buffer_size`.
+    pub shrink_body_buffer_threshold:usize,
 
     /// default buffer size for initiating buffer for reading
     pub default_read_buffer_size:usize,
@@ -265,6 +271,9 @@ impl ServerConfigurations {
             listeners_count:1,
             max_buffer_size_for_cache_reading_buffers: READING_BUF_LEN,
             max_buffer_size_for_cache_writing_buffers: WRITING_BUF_LEN,
+            shrink_reading_buffer_threshold: 512 * 1024,
+            shrink_writing_buffer_threshold: 512 * 1024,
+            shrink_body_buffer_threshold: 512 * 1024,
             #[cfg(feature = "apply_serving_request_timeout")]
             max_request_timeout_in_seconds:20,
             worker_threads_count:worker_threads,
