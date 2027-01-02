@@ -2039,13 +2039,13 @@ impl  ConnectionStream {
            let mut each_request_body_reading_buffer =
                BodyReadingBuffer::new(er);
            let mut reading_buffer = rb;
-           let  response_buffer = wb;
+           let mut response_buffer = wb;
 
           'main_loop: loop {
               reserve_buf(&mut reading_buffer);
 
               if let Ok(read_size)
-                  = match stream {
+                  = match &mut stream {
                   #[cfg(feature = "support_tls")]
                   HttpStream::AsyncSecure(s) => {
                       let (r,_) = s.read(unsafe{reading_buffer.unsafe_clone()}).await;
@@ -2101,7 +2101,7 @@ impl  ConnectionStream {
                                   let config = get_server_config().max_request_size;
                                   if *cl +  total_request_size >  config {
                                       let response = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                      let _ = match stream {
+                                      let _ = match &mut stream {
                                           #[cfg(feature = "support_tls")]
                                           HttpStream::AsyncSecure(s) => s.write_all_slice(response.as_slice()).await,
                                           HttpStream::Async(io_stream) => {
@@ -2330,7 +2330,7 @@ impl  ConnectionStream {
                                               }
                                               while rem > 0 {
 
-                                                  let r = match stream {
+                                                  let r = match &mut stream {
                                                       #[cfg(feature = "support_tls")]
                                                       HttpStream::AsyncSecure(s) => {
                                                           let (r,_) = s.read(unsafe{reading_buffer.unsafe_clone()}).await ;
