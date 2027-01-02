@@ -46,8 +46,11 @@ impl LazyResponse {
 
     pub fn new()->Self{
         let mut headers = HashMap::new();
-        let date = httpdate::fmt_http_date(std::time::SystemTime::now());
-        headers.insert("DATE".into(),date);
+        #[cfg(not(feature = "never_send_date_header"))]
+        {
+            let date = httpdate::fmt_http_date(std::time::SystemTime::now());
+            headers.insert("DATE".into(),date);
+        }
         LazyResponse {
             http_status_code:HttpStatusCode::OK,
             headers,

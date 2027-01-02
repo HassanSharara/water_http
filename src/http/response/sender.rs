@@ -19,7 +19,7 @@ use water_http_utils::request::HttpMethod;
 use crate::http::{FileRSender, ResponseData};
 use crate::http::date_setter::{write_date_header, write_ok_status_and_date};
 
-#[cfg(not(any(feature = "use_io_uring",feature = "use_only_http1")))]
+#[cfg(all(not(any(feature = "use_io_uring", feature = "use_only_http1")), not(feature = "never_send_date_header")))]
 use crate::http::date_setter::date_header_value;
 
 use crate::http::status_code::{HttpStatusCode as StatusCode, HttpStatusCode};
@@ -160,8 +160,9 @@ impl<'a,'b,const H:usize,const Q:usize> Http2Sender<'a,'b,H,Q> {
 impl<'a,'b,const H:usize,const Q:usize> HttpSenderTrait for Http2Sender<'a,'b,H,Q> {
     fn send_status_code(&mut self, http_status: StatusCode) {
         if self.response_builder.is_some() {return;}
-        let response = H2Response::builder().status(http_status.status.get())
-            .header(http::header::DATE, date_header_value());
+        let response = H2Response::builder().status(http_status.status.get());
+        #[cfg(not(feature = "never_send_date_header"))]
+        let response = response.header(http::header::DATE, date_header_value());
         self.response_builder = Some(response);
     }
 
